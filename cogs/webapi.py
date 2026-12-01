@@ -48,13 +48,14 @@ def level_from_xp(xp: int) -> int:
 
 
 # mirrors cogs/management.py's management._discover_cogs (excludes
-# __init__.py/storage.py) - kept as its own directory scan rather than
-# imported, matching this file's zero-import-coupling philosophy for mirrored
-# logic. _toggleable_cog_names narrows it like Management._toggleable_names
-# (further excludes management/help). webapi itself IS toggleable per that
-# list (toggling it is a no-op since webapi has no cog_enabled gate), so it's
-# deliberately not excluded.
-_NON_COGS = {"__init__", "storage"}
+# __init__.py and the storage.py/llm.py helper modules) - kept as its own
+# directory scan rather than imported, matching this file's
+# zero-import-coupling philosophy for mirrored logic. _toggleable_cog_names
+# narrows it like Management._toggleable_names (further excludes
+# management/help). webapi itself IS toggleable per that list (toggling it is
+# a no-op since webapi has no cog_enabled gate), so it's deliberately not
+# excluded.
+_NON_COGS = {"__init__", "storage", "llm"}
 _NON_TOGGLEABLE = _NON_COGS | {"management", "help"}
 
 
@@ -82,7 +83,7 @@ _HEALTH_JSON_FILES = (
     "xp.json", "messages.json", "leveling_exclude.json",
     "economy.json", "summary.json", "cerberus.json", "verification.json",
     "management.json", "palantir.json", "palantir_messages.json",
-    "reminders.json", "tickets.json",
+    "reminders.json", "tickets.json", "llm_usage.json",
 )
 
 
@@ -931,6 +932,7 @@ class WebAPI(commands.Cog):
             "exempt_roles": len(conf.get("exempt_role_ids", [])),
             "exempt_users": len(conf.get("exempt_user_ids", [])),
             "protected_roles": len(conf.get("protected_role_ids", [])),
+            "ai_assessment": bool(conf.get("ai_assessment", False)),
             "lockdown": {
                 "active": active,
                 "started_at": ld.get("started_at"),

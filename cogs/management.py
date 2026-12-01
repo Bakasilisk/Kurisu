@@ -9,9 +9,9 @@ from .storage import data_path, load_json, save_json_atomic
 MANAGEMENT_FILE = data_path("management.json")
 COGS_DIR = os.path.dirname(__file__)
 
-# Files in cogs/ that aren't behavioral cogs themselves and shouldn't show up in
-# discovery/toggle lists.
-_NON_COG_FILES = {"__init__.py", "storage.py"}
+# Files in cogs/ that aren't behavioral cogs themselves (package init and shared
+# helper modules) and shouldn't show up in discovery/toggle lists.
+_NON_COG_FILES = {"__init__.py", "storage.py", "llm.py"}
 
 
 def _discover_cogs() -> dict[str, str]:

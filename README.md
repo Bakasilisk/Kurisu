@@ -19,6 +19,7 @@ local SQLite database (`stats.db`) for server statistics. Command prefix is `.`.
   [Trace Anime](#trace-anime) ·
   [AniList](#anilist) ·
   [Summary](#summary) ·
+  [Explain](#explain) ·
   [Reminders](#reminders) ·
   [Tickets](#tickets) ·
   [Export](#export) ·
@@ -158,7 +159,14 @@ and member joins/leaves — in a local SQLite database (`stats.db`, path configu
 to 5, capped at 25.
 
 `stats wrapped` / `stats serverwrapped` are a Spotify-Wrapped-style yearly recap, in German with
-Kurisu commenting on each page (text variants in `assets/wrapped/lines.json`). `year` defaults to
+Kurisu commenting on each page. With an `ANTHROPIC_API_KEY` configured, Claude (`claude-opus-5-5`)
+writes those comments for the member's actual numbers, in the voice of the hand-written variants
+in `assets/wrapped/lines.json`. Sent to the Anthropic API are aggregate numbers, the member's
+display name or the server name, and the names and IDs of the story's top channels (and, for the
+server story, of its top posters) — never message content. Without a key, on any API failure, or past 100 generations per
+server per 24 hours, the hand-written variants are used instead — per page section if only one
+comment is unusable. A generated story's text is kept for 24 hours, so reopening it is free and
+reads the same. `year` defaults to
 the current year (shown as "bis jetzt") and covers that whole calendar year. The story is five
 pages flipped with ◀/▶ buttons (only the invoker can use them; they stop working after 5 minutes
 idle), and the last page is an image card. Via `/` the story is private and the last page has a
@@ -238,9 +246,21 @@ All cerberus commands require `Manage Server`:
 | `cerberus exempt add/remove/list <role\|member>` | Exempt roles/members from all checks |
 | `cerberus protectedrole add/remove/list <role>` | Roles that keep send permission during lockdown |
 | `cerberus unlock` | Lift an active lockdown |
+| `cerberus assess [on\|off]` | Toggle the advisory Claude assessment on alerts (bare: show the state) |
 
 Bots, the server owner, and members with Manage Messages or Administrator are always
 exempt, in addition to the configured exempt list.
+
+**AI assessment (opt-in, off by default).** With `.cerberus assess on` and an
+`ANTHROPIC_API_KEY` configured, each detection alert gets a second opinion from Claude
+(`claude-opus-5-5`): a verdict (likely scam / spam / raid / benign / unclear), a confidence and a
+one-line reason, added to the alert embed as a field marked "advisory only" a few seconds after
+the alert is posted. It never takes, changes or delays any action — timeout, delete and alert run
+exactly as without it, and a failed or refused assessment just leaves the alert as it is. Turning
+it on means a detected member's flagged messages (up to 10, 500 characters each) and at most one
+attached image are sent to the Anthropic API. Capped at 5 assessments per server per 10 minutes;
+identical content posted by several accounts during a wave is assessed once and the verdict
+reused. `cerberus status` shows whether it is on.
 
 Known v1 limitations: webhook messages are safely ignored rather than acted upon (a webhook
 can't be timed out); detection thresholds are fixed constants, not yet per-server tunable.
@@ -386,11 +406,32 @@ usage as `N/10 (24h)` for non-exempt runs. Only one summary can run per channel 
 invoking it sends the channel's recent content to the Anthropic API, and each call costs a few
 cents.
 
+Images are part of the summary: the newest up to 6 images in the window are sent to the model
+along with the text, so it can say what people were reacting to; the footer shows how many were
+included. Never sent are spoilered attachments, anything in an age-restricted channel (or a
+thread whose parent can't be resolved), and images that are too large (over 8 MB, or over
+40 megapixels for JPEG / 8 megapixels for other formats) — those appear to the model only as a
+filename, as all images did before. Images are downscaled before sending.
+
+### Explain
+
+Right-click (or long-press) a message → Apps → **Explain image**. Kurisu explains what the image
+shows — and, for a meme, reference, screenshot or chart, what the point is — in a reply only you
+can see, written in your Discord client's language (German if unknown). It uses the message's
+first image attachment (spoilered ones included, since the reply is private), otherwise the first
+embed image or thumbnail; the message's text is sent along as context. Server-only.
+
+Powered by `claude-opus-5-5`; requires `ANTHROPIC_API_KEY`, and replies that it isn't configured
+without it. Members are limited to 5 explanations per hour, and each server to 30 per 24 hours
+(rolling windows; Manage Server and the bot owner are exempt, and a failed call doesn't count).
+Can be disabled per server with `.feature disable explain`. Note: using it sends that image and
+the message's text to the Anthropic API.
+
 ### Reminders
 
 | Command | Does |
 |---|---|
-| `remindme <duration> <text>` | Set a reminder, e.g. `.remindme 2h walk the dog` (durations like timeouts: `10m`, `2h`, `1d`) |
+| `remindme <duration> <text>` | Set a reminder, e.g. `.remindme 2h walk the dog` (durations like timeouts: `10m`, `2h`, `1d`) — or a natural time, e.g. `.remindme morgen um 18 Uhr zocken` (see below) |
 | `reminders` | List your pending reminders |
 | `forget <id>` | Cancel a pending reminder by ID |
 
@@ -399,6 +440,16 @@ permission, …) it falls back to a DM. A reminder that comes due while the bot 
 fires — late by more than two minutes, it's delivered with an apology — checked on a 30-second
 tick, so delivery can lag up to that long. Durations can't exceed 90 days and reminder text 500
 characters; each member can have at most 10 pending reminders at once.
+
+**Natural-language times.** If the first word isn't a duration and an `ANTHROPIC_API_KEY` is
+configured, the whole phrase is handed to Claude (`claude-haiku-5-5`) to find the time, in German
+or English: `.remindme morgen um 18 Uhr zocken`, `.remindme in zwei stunden pizza aus dem ofen`,
+`.remindme next friday 9am call mum`, `.remindme 25.12. 10:00 Geschenke`. Times are read as
+Europe/Berlin; a date without a time means 09:00, and a time that has already passed today means
+tomorrow. The confirmation shows the absolute time so you can check the interpretation. Each
+member gets 20 interpretations per 24 hours; plain durations (`10m`/`2h`/`1d`) are unlimited and
+never touch the API. Without a key, or when the phrase can't be understood, you get the usual
+"not a valid duration" reply. Note: on this path the text you typed is sent to the Anthropic API.
 
 ### Tickets
 
@@ -580,6 +631,7 @@ manual setup needed:
 | `palantir.json`, `palantir_messages.json` | Palantir config, message cache |
 | `management.json` | Unloaded extensions, per-guild feature toggles |
 | `summary.json` | Summary rate-limit state |
+| `llm_usage.json` | Rate-limit state of the other Claude-backed features (explain, reminders, wrapped) |
 | `reminders.json` | Pending reminders |
 | `tickets.json` | Ticket channel per server, open/closed tickets with transcripts |
 | `stats.db` | Server statistics (SQLite — the one non-JSON data file) |

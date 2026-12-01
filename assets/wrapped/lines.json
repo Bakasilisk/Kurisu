@@ -1,5 +1,5 @@
 {
-  "_doc": "Kurisu-Kommentare für stats wrapped. Pro Seite und Bereich wird eine Variante zufällig gewählt. Platzhalter in {geschweiften Klammern} füllt der Bot. Etwa jede dritte Variante enthält eine Steins;Gate-Referenz.",
+  "_doc": "Kurisu-Kommentare für stats wrapped. Die Kommentare schreibt Claude pro Story passend zu den Zahlen; diese Datei hat zwei Rollen: (1) user/server werden komplett als Stilreferenz in den System-Prompt gelegt (Ton, Länge, Humor hier ändern, nicht im Code), (2) Fallback: fehlt ein Kommentar oder ist er unbrauchbar, wird für genau diesen Bereich eine Variante zufällig gewählt; ohne API-Key, bei API-Fehlern oder am Tageslimit des Servers kommt die ganze Story von hier. empty bleibt immer statisch. Platzhalter in {geschweiften Klammern} füllt der Bot. Etwa jede dritte Variante enthält eine Steins;Gate-Referenz.",
 
   "user": {
     "messages": {

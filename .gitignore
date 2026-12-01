@@ -42,6 +42,9 @@ reminders.json
 # Tickets data
 tickets.json
 
+# LLM quota data (cogs/llm.py, shared by the Claude features)
+llm_usage.json
+
 # Stats data
 stats.db
 stats.db-wal
