@@ -444,7 +444,8 @@ the message's text to the Anthropic API.
 | `forget <id>` | Cancel a pending reminder by ID |
 
 Delivery pings you in the channel the reminder was set in; if that fails (channel deleted, no
-permission, …) it falls back to a DM. A reminder that comes due while the bot is offline still
+permission, …) it falls back to a DM. Only you are pinged: an `@everyone`, role or other member
+mention in the reminder text shows up but notifies nobody. A reminder that comes due while the bot is offline still
 fires — late by more than two minutes, it's delivered with an apology — checked on a 30-second
 tick, so delivery can lag up to that long. Durations can't exceed 90 days and reminder text 500
 characters; each member can have at most 10 pending reminders at once.
