@@ -161,8 +161,9 @@ to 5, capped at 25.
 `stats wrapped` / `stats serverwrapped` are a Spotify-Wrapped-style yearly recap, in German with
 Kurisu commenting on each page. With an `ANTHROPIC_API_KEY` configured, Claude (`claude-opus-5-5`)
 writes those comments for the member's actual numbers, in the voice of the hand-written variants
-in `assets/wrapped/lines.json`; only aggregate numbers, channel names and the display/server name
-are sent, never message content. Without a key, on any API failure, or past 100 generations per
+in `assets/wrapped/lines.json`. Sent to the Anthropic API are aggregate numbers, the member's
+display name or the server name, and the names and IDs of the story's top channels (and, for the
+server story, of its top posters) — never message content. Without a key, on any API failure, or past 100 generations per
 server per 24 hours, the hand-written variants are used instead — per page section if only one
 comment is unusable. A generated story's text is kept for 24 hours, so reopening it is free and
 reads the same. `year` defaults to

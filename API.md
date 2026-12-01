@@ -47,6 +47,7 @@ Which cogs' data is surfaced through this API, and which are deliberately left o
 | export | yes (spicy) | `POST`/`GET /export` (job start/status) + `GET /export/download` (CSV) — on-demand message export (4 weeks by default, 1–12 selectable via the `weeks` body field), the one endpoint family that returns message content; sourced live from Discord via `channel.history`, never from palantir's cache |
 | reminders | yes (self) | `/users/{uid}/reminders` — a user's own pending reminders only |
 | anilist, triggers, captions, aidetect, trace | no | stateless — nothing persisted |
+| summary, explain | no | only rate-limit state is persisted (`summary.json`, `llm_usage.json`), visible through `/health` as file size/mtime only; both appear in `/features` |
 | management | config only (spicy) | `/features` — per-guild `.feature` toggle state, one entry per toggleable cog; global disable state also surfaced |
 | help, webapi | no | infra cogs — nothing persisted worth surfacing |
 | bot / runtime | yes (owner) | `/health` — uptime, gateway latency, per-cog load state, data-file sizes; never file contents |
@@ -167,7 +168,7 @@ Bot runtime state: uptime, gateway latency, which cogs loaded, and the size of t
 - `started_at` — ISO8601 UTC, when `bot.py`'s `main()` began loading extensions. `uptime_seconds` — integer seconds since then. Both are `null` when the running process predates this field (it is set by `bot.py`, so it needs a full bot restart, not a `.cog reload webapi`).
 - `latency_ms` — gateway heartbeat latency in milliseconds, one decimal; `null` before the first heartbeat or while disconnected.
 - `guild_count` — as in `/meta`. `member_count` — sum of each guild's member count (a guild whose count Discord hasn't sent counts as 0).
-- `cogs` — one entry per `cogs/*.py` except `__init__.py` and `storage.py`, sorted by name. `state` is checked in this order: `disabled` (in `management.json`'s global `disabled_extensions`), `loaded`, `failed` (raised during `bot.py`'s startup load; `error` is `"<ExceptionType>: <message>"`), else `unloaded`. `error` is `null` unless `state` is `failed`. A cog that failed at startup and was later loaded by hand shows `loaded`. Load failures from `.cog load` after startup are not recorded, so such a cog shows `unloaded`.
+- `cogs` — one entry per `cogs/*.py` except `__init__.py` and the helper modules `storage.py`/`llm.py`, sorted by name. `state` is checked in this order: `disabled` (in `management.json`'s global `disabled_extensions`), `loaded`, `failed` (raised during `bot.py`'s startup load; `error` is `"<ExceptionType>: <message>"`), else `unloaded`. `error` is `null` unless `state` is `failed`. A cog that failed at startup and was later loaded by hand shows `loaded`. Load failures from `.cog load` after startup are not recorded, so such a cog shows `unloaded`.
 - `data_files` — `stats.db` (at `STATS_DB_PATH`), its `-wal` file, and the JSON data files the bot writes in the repo root (`warnings.json`, `xp.json`, `economy.json`, `palantir_messages.json`, …); files that don't exist are omitted. `modified` is the file's mtime, ISO8601 UTC. Only `os.stat` is used: **file contents are never read or returned** (`palantir_messages.json` is palantir's message cache, see `/palantir`).
 
 ### GET `/api/guilds`
