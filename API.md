@@ -464,6 +464,7 @@ Cerberus (raid/spam defense) configuration and live lockdown status.
   "exempt_roles": 2,
   "exempt_users": 1,
   "protected_roles": 1,
+  "ai_assessment": false,
   "lockdown": {
     "active": false,
     "started_at": null,
@@ -478,6 +479,7 @@ Cerberus (raid/spam defense) configuration and live lockdown status.
 - `mode` — `"shadow"` (detect + alert only) or `"active"` (also takes action); defaults to `"shadow"` if unconfigured.
 - `log_channel` — the configured Cerberus alert channel, or `null` if unset.
 - `exempt_roles` / `exempt_users` / `protected_roles` — **counts only**, not the actual role/user lists — a consumer that needs the specifics is expected to be a mod using the bot's own `.cerberus exempt list` / `.cerberus protectedrole list` commands, not this API.
+- `ai_assessment` — whether the guild has opted in (`.cerberus assess on`) to an advisory Claude second opinion on detection alerts; `false` if unset. When on, a detected member's flagged messages (and up to one image) are sent to the Anthropic API. It reflects the per-guild opt-in only, not whether an API key is configured on the bot, and it never affects enforcement.
 - `lockdown.active` — whether a guild-wide lockdown is currently in effect.
 - `lockdown.remaining_seconds` — seconds until auto-lift, `0` if not active or if `stay_locked`.
 - `lockdown.stay_locked` — `true` when the lockdown has no `expires_at` (a repeat-trigger lockdown that holds until a mod runs `.cerberus unlock`), matching the same "stay locked" semantics as `cogs/cerberus.py`'s `_start_lockdown`.
