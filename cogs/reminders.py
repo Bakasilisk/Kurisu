@@ -177,10 +177,18 @@ class Reminders(commands.Cog):
         if late > LATE_THRESHOLD_SECONDS:
             content += " *(sorry this is late — I was offline when it was due)*"
 
+        # The text is whatever the user typed (or what Claude extracted from it):
+        # without this, an @everyone/@here or role mention in it would ping for
+        # real wherever the bot may mention everyone. Only the reminder's owner
+        # is pinged; any other mention renders but stays silent.
+        allowed = discord.AllowedMentions(
+            everyone=False, roles=False, users=[discord.Object(id=reminder["user_id"])]
+        )
+
         channel = self.bot.get_channel(reminder["channel_id"])
         if channel is not None:
             try:
-                await channel.send(content)
+                await channel.send(content, allowed_mentions=allowed)
                 return
             except (discord.Forbidden, discord.HTTPException):
                 pass
@@ -193,7 +201,7 @@ class Reminders(commands.Cog):
                 user = None
         if user is not None:
             try:
-                await user.send(content)
+                await user.send(content, allowed_mentions=allowed)
                 return
             except (discord.Forbidden, discord.HTTPException):
                 pass
