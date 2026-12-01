@@ -70,6 +70,7 @@ INITIAL_EXTENSIONS = [
     "cogs.trace",
     "cogs.anilist",
     "cogs.summary",
+    "cogs.explain",
     "cogs.reminders",
     "cogs.tickets",
     "cogs.export",
