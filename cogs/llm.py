@@ -337,6 +337,21 @@ class RollingQuota:
     def _entries(self, scope) -> list:
         return _usage.get(self.feature, {}).get(str(scope), [])
 
+    def _timestamps(self, scope, window_seconds: float, user_id, now: float) -> list:
+        """Timestamps of the runs inside the window. With user_id, only that user's."""
+        uid = None if user_id is None else str(user_id)
+        return [
+            ts for entry_uid, ts in self._entries(scope)
+            if ts > now - window_seconds and (uid is None or entry_uid == uid)
+        ]
+
+    def count(self, scope, *, window_seconds: float, user_id=None, now: float | None = None) -> int:
+        """Runs counted in (feature, scope) inside the window — e.g. for an "N/5" footer.
+        With user_id, only that user's entries count."""
+        if now is None:
+            now = time.time()
+        return len(self._timestamps(scope, window_seconds, user_id, now))
+
     def retry_after(
         self, scope, *, window_seconds: float, limit: int, user_id=None, now: float | None = None
     ) -> float:
@@ -344,11 +359,7 @@ class RollingQuota:
         With user_id, only that user's entries count."""
         if now is None:
             now = time.time()
-        uid = None if user_id is None else str(user_id)
-        counted = [
-            ts for entry_uid, ts in self._entries(scope)
-            if ts > now - window_seconds and (uid is None or entry_uid == uid)
-        ]
+        counted = self._timestamps(scope, window_seconds, user_id, now)
         if len(counted) < limit:
             return 0
         # min(), not counted[0]: robust to a clock step / out-of-order entries.
