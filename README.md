@@ -540,6 +540,10 @@ keeps the notes it started with. Notes are stored unencrypted in `chat_memory.js
 each with the Discord user ID it is about, and stay until a mod or the member deletes them, also
 after the member leaves.
 
+Mods can do all of this in the web dashboard too (kurisu-web, "Memory" tab): the web API lets
+members with Manage Server and the bot owner list, add, edit and delete notes and switch the
+memory on or off. The bot checks that right in Discord on every such request.
+
 **Web search.** When a question needs current facts (weather, news, prices, …), she may search
 the web for it — normally once per question, and she decides herself whether it is needed. The
 sources (up to two links, shown as site names) appear in small print under the answer. Each
@@ -779,6 +783,7 @@ manual setup needed:
 | `management.json` | Unloaded extensions, per-guild feature toggles |
 | `chat_memory.json` | Kurisu's chat notes about each server and its members |
 | `llm_usage.json` | Rate-limit state of the Claude-backed features (summary, explain, reminders, wrapped, catchup, chat) |
+| `llm_stats.json` | Daily token totals of the Claude-backed features per server, feature and model, kept 400 days; numbers only, shown as estimated cost in the web dashboard |
 | `reminders.json` | Pending reminders |
 | `tickets.json` | Ticket channel per server, open/closed tickets with transcripts |
 | `stats.db` | Server statistics (SQLite — the one non-JSON data file) |

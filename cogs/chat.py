@@ -179,9 +179,11 @@ class Thread:
 def _plain(text: str) -> str:
     """NFKC-normalised and without invisible format characters, so a tag can't
     be smuggled past the defusing below as "＜/text＞" or with a zero-width
-    character inside it."""
+    character inside it. Lone surrogates (Cs) go too: JSON from the web API
+    can carry one, it would be stored fine, and then every request that
+    includes the note would fail to encode as UTF-8."""
     text = unicodedata.normalize("NFKC", text or "")
-    return "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    return "".join(ch for ch in text if unicodedata.category(ch) not in ("Cf", "Cs"))
 
 
 def _clean_name(name: str) -> str:
@@ -871,6 +873,7 @@ class Chat(commands.Cog):
                             tools=[CHAT_SEARCH_TOOL] if can_search else None,
                             timeout=CHAT_SEARCH_TIMEOUT_SECONDS if can_search else CHAT_TIMEOUT_SECONDS,
                             log_name="Chat",
+                            scope=guild_id,
                         )
                     except llm.LLMUnavailable as e:
                         counted = e.reason in CHAT_BILLED_REASONS
@@ -969,6 +972,83 @@ class Chat(commands.Cog):
 
     # --- Memory commands (mods) -------------------------------------------------
 
+    # --- Memory, for mods ---------------------------------------------------
+    # The Discord commands below and the web API (cogs/webapi.py, reached via
+    # bot.get_cog("Chat")) both go through these, so a note is validated,
+    # saved and logged the same way wherever the change comes from. None of
+    # them awaits, and none checks permissions: the caller has done that.
+    # Logs carry ids and lengths, never note text.
+
+    NOTE_CHAR_LIMIT = CHAT_NOTE_CHAR_LIMIT
+
+    def memory_state(self, guild_id: int) -> dict:
+        """{"enabled", "notes"}: copies of the guild's notes, newest first."""
+        memory = guild_memory(self._memory, guild_id)
+        notes = sorted(memory["notes"], key=lambda n: n["id"], reverse=True)
+        return {"enabled": memory["enabled"], "notes": [dict(n) for n in notes]}
+
+    def mod_add_note(self, guild_id: int, mod_id: int, text: str, about: int | None, *, via: str = "discord"):
+        """(note, "ok"), or (None, "empty" | "duplicate")."""
+        memory = guild_memory(self._memory, guild_id)
+        note, result = add_note(memory, text, about=about, by=mod_id, source="mod", now=time.time())
+        if note is not None:
+            self._save_memory()
+            logger.info("Chat: note %s entered by mod %s in guild %s (%s)", note["id"], mod_id, guild_id, via)
+        return note, result
+
+    def mod_edit_note(self, guild_id: int, mod_id: int, note_id: int, text: str, *, via: str = "discord"):
+        """(note, "ok"), or (None, "missing" | "empty")."""
+        _, note = self._find_note(guild_id, note_id)
+        if note is None:
+            return None, "missing"
+        text = clean_note(text)
+        if not text:
+            return None, "empty"
+        # The text is the mod's now, and the list should say so.
+        note.update(text=text, by=mod_id, source="mod")
+        self._save_memory()
+        logger.info("Chat: note %s edited by mod %s in guild %s (%s)", note_id, mod_id, guild_id, via)
+        return note, "ok"
+
+    def mod_forget_note(self, guild_id: int, mod_id: int, note_id: int, *, via: str = "discord") -> bool:
+        memory, note = self._find_note(guild_id, note_id)
+        if note is None:
+            return False
+        memory["notes"].remove(note)
+        self._save_memory()
+        logger.info("Chat: note %s deleted by mod %s in guild %s (%s)", note_id, mod_id, guild_id, via)
+        return True
+
+    def mod_forget_member(self, guild_id: int, mod_id: int, user_id: int, *, via: str = "discord") -> int:
+        """Delete every note about one member; returns how many."""
+        memory = guild_memory(self._memory, guild_id)
+        before = len(memory["notes"])
+        memory["notes"] = [n for n in memory["notes"] if n["about"] != user_id]
+        removed = before - len(memory["notes"])
+        if removed:
+            self._save_memory()
+            logger.info(
+                "Chat: %d notes about user %s deleted by mod %s in guild %s (%s)",
+                removed, user_id, mod_id, guild_id, via,
+            )
+        return removed
+
+    def mod_clear_notes(self, guild_id: int, mod_id: int, *, via: str = "discord") -> int:
+        """Delete all of the guild's notes; returns how many."""
+        memory = guild_memory(self._memory, guild_id)
+        removed = len(memory["notes"])
+        memory["notes"] = []
+        self._save_memory()
+        logger.info("Chat: all %d notes deleted by mod %s in guild %s (%s)", removed, mod_id, guild_id, via)
+        return removed
+
+    def mod_set_memory(self, guild_id: int, mod_id: int, enabled: bool, *, via: str = "discord") -> None:
+        guild_memory(self._memory, guild_id)["enabled"] = enabled
+        self._save_memory()
+        logger.info(
+            "Chat: memory turned %s by mod %s in guild %s (%s)", "on" if enabled else "off", mod_id, guild_id, via
+        )
+
     @staticmethod
     async def _mod_reply(ctx, text: str):
         """Private on `/`, a normal reply on `.`; never pings."""
@@ -1034,15 +1114,10 @@ class Chat(commands.Cog):
             # member's name. On prefix only a mention or an ID names a member.
             typed = re.search(r"\badd\s+(.*)$", ctx.message.content, re.IGNORECASE | re.DOTALL)
             member, text = None, typed.group(1) if typed else text
-        memory = guild_memory(self._memory, ctx.guild.id)
-        note, result = add_note(
-            memory, text, about=member.id if member else None, by=ctx.author.id, source="mod", now=time.time()
-        )
+        note, result = self.mod_add_note(ctx.guild.id, ctx.author.id, text, member.id if member else None)
         if note is None:
             await self._mod_reply(ctx, "She already has that note." if result == "duplicate" else "That note is empty.")
             return
-        self._save_memory()
-        logger.info("Chat: note %s entered by mod %s in guild %s", note["id"], ctx.author.id, ctx.guild.id)
         subject = f"<@{member.id}>" if member else "the server"
         await self._mod_reply(ctx, f"Saved as note `#{note['id']}` about {subject}.")
 
@@ -1056,15 +1131,10 @@ class Chat(commands.Cog):
     @app_commands.describe(number="The note's number from /memory list.", text="The new text, up to 200 characters.")
     async def memory_edit(self, ctx, number: int, *, text: str):
         """Replace the text of a note."""
-        _, note = self._find_note(ctx.guild.id, number)
-        text = clean_note(text)
-        if note is None or not text:
-            await self._mod_reply(ctx, f"There is no note `#{number}`." if note is None else "That note is empty.")
+        note, result = self.mod_edit_note(ctx.guild.id, ctx.author.id, number, text)
+        if note is None:
+            await self._mod_reply(ctx, f"There is no note `#{number}`." if result == "missing" else "That note is empty.")
             return
-        # The text is the mod's now, and the list should say so.
-        note.update(text=text, by=ctx.author.id, source="mod")
-        self._save_memory()
-        logger.info("Chat: note %s edited by mod %s in guild %s", number, ctx.author.id, ctx.guild.id)
         await self._mod_reply(ctx, f"Note `#{number}` updated.")
 
     @memory.command(name="forget", description="Delete one note.")
@@ -1073,13 +1143,9 @@ class Chat(commands.Cog):
     @app_commands.describe(number="The note's number from /memory list.")
     async def memory_forget(self, ctx, number: int):
         """Delete one note."""
-        memory, note = self._find_note(ctx.guild.id, number)
-        if note is None:
+        if not self.mod_forget_note(ctx.guild.id, ctx.author.id, number):
             await self._mod_reply(ctx, f"There is no note `#{number}`.")
             return
-        memory["notes"].remove(note)
-        self._save_memory()
-        logger.info("Chat: note %s deleted by mod %s in guild %s", number, ctx.author.id, ctx.guild.id)
         await self._mod_reply(ctx, f"Note `#{number}` deleted.")
 
     @memory.command(name="forget-member", description="Delete every note about one member.")
@@ -1088,16 +1154,7 @@ class Chat(commands.Cog):
     @app_commands.describe(member="The member whose notes to delete.")
     async def memory_forget_member(self, ctx, member: discord.User):
         """Delete every note about one member (also works by ID for someone who left)."""
-        memory = guild_memory(self._memory, ctx.guild.id)
-        before = len(memory["notes"])
-        memory["notes"] = [n for n in memory["notes"] if n["about"] != member.id]
-        removed = before - len(memory["notes"])
-        if removed:
-            self._save_memory()
-            logger.info(
-                "Chat: %d notes about user %s deleted by mod %s in guild %s",
-                removed, member.id, ctx.author.id, ctx.guild.id,
-            )
+        removed = self.mod_forget_member(ctx.guild.id, ctx.author.id, member.id)
         await self._mod_reply(ctx, f"Deleted {removed} notes about that member.")
 
     @memory.command(name="clear", description="Delete all of Kurisu's notes for this server.")
@@ -1114,17 +1171,11 @@ class Chat(commands.Cog):
                 "To proceed, run `.memory clear confirm` (or `/memory clear confirm:confirm`).",
             )
             return
-        removed = len(memory["notes"])
-        memory["notes"] = []
-        self._save_memory()
-        logger.info("Chat: all %d notes deleted by mod %s in guild %s", removed, ctx.author.id, ctx.guild.id)
+        removed = self.mod_clear_notes(ctx.guild.id, ctx.author.id)
         await self._mod_reply(ctx, f"Deleted {removed} notes.")
 
     async def _set_memory(self, ctx, enabled: bool) -> None:
-        memory = guild_memory(self._memory, ctx.guild.id)
-        memory["enabled"] = enabled
-        self._save_memory()
-        logger.info("Chat: memory turned %s by mod %s in guild %s", "on" if enabled else "off", ctx.author.id, ctx.guild.id)
+        self.mod_set_memory(ctx.guild.id, ctx.author.id, enabled)
         await self._mod_reply(
             ctx,
             "Memory is on: she reads her notes and takes new ones." if enabled

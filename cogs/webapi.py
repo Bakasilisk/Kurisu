@@ -83,7 +83,8 @@ _HEALTH_JSON_FILES = (
     "xp.json", "messages.json", "leveling_exclude.json",
     "economy.json", "cerberus.json", "verification.json",
     "management.json", "palantir.json", "palantir_messages.json",
-    "reminders.json", "tickets.json", "llm_usage.json", "chat_memory.json",
+    "reminders.json", "tickets.json", "llm_usage.json", "llm_stats.json",
+    "chat_memory.json",
 )
 
 
@@ -172,6 +173,14 @@ class WebAPI(commands.Cog):
         r.add_get("/api/guilds/{gid}/export", self._handle_export_status)
         r.add_get("/api/guilds/{gid}/export/download", self._handle_export_download)
         r.add_get("/api/users/{uid}/reminders", self._handle_user_reminders)
+        r.add_get("/api/llm-usage", self._handle_llm_usage_all)
+        r.add_get("/api/guilds/{gid}/llm-usage", self._handle_llm_usage)
+        r.add_get("/api/guilds/{gid}/memory", self._handle_memory)
+        r.add_put("/api/guilds/{gid}/memory", self._handle_memory_set)
+        r.add_post("/api/guilds/{gid}/memory/notes", self._handle_note_add)
+        r.add_delete("/api/guilds/{gid}/memory/notes", self._handle_notes_delete)
+        r.add_patch("/api/guilds/{gid}/memory/notes/{nid}", self._handle_note_edit)
+        r.add_delete("/api/guilds/{gid}/memory/notes/{nid}", self._handle_note_delete)
 
     # --- Lifecycle ------------------------------------------------------
 
@@ -301,9 +310,10 @@ class WebAPI(commands.Cog):
                 self._owner_id = getattr(self.bot, "owner_id", None)
         return self._owner_id
 
-    async def _export_permitted(self, guild, uid: int) -> bool:
-        """Live permission check shared by export start and download - the
-        API's most sensitive endpoints (the download returns message content).
+    async def _manage_permitted(self, guild, uid: int) -> bool:
+        """Live permission check shared by the manager-tier endpoints: export
+        start and download (the download returns message content), Kurisu's
+        notes (read and write) and the LLM usage figures.
         A web session caches guild rights for days, so the bot re-verifies on
         every call rather than trusting the caller. Bot owner, or a live Manage
         Server holder (covers Administrator and the guild owner via discord.py's
@@ -311,6 +321,73 @@ class WebAPI(commands.Cog):
         owner_id = await self._resolve_owner_id()
         member = guild.get_member(uid)
         return uid == owner_id or (member is not None and member.guild_permissions.manage_guild)
+
+    async def _manager_or_error(self, request: web.Request, body=None):
+        """(guild, uid, None) for a manager-tier request, else (None, None,
+        error response). `requested_by` is mandatory - a client that omits it
+        can't skip the live check - and comes from the JSON `body` when one is
+        given (POST/PUT/PATCH), from the query string otherwise."""
+        guild, err = self._guild_or_error(request)
+        if err:
+            return None, None, err
+        raw = body.get("requested_by") if isinstance(body, dict) else request.query.get("requested_by")
+        uid = self._int_or_none(raw)
+        if uid is None:
+            return None, None, web.json_response({"error": "invalid requested_by"}, status=400)
+        if not await self._manage_permitted(guild, uid):
+            return None, None, web.json_response({"error": "not permitted"}, status=403)
+        return guild, uid, None
+
+    @staticmethod
+    def _int_or_none(raw) -> int | None:
+        """An id from a query string or JSON body as int; None for anything
+        that isn't one (missing, text, a boolean, a float such as 1e999)."""
+        if isinstance(raw, (bool, float)):
+            return None
+        try:
+            return int(raw)
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    @staticmethod
+    async def _json_body(request: web.Request):
+        """The request's JSON object, or (None, 400 response)."""
+        try:
+            body = await request.json()
+        except (ValueError, LookupError, RecursionError):
+            # ValueError covers JSONDecodeError, UnicodeDecodeError and
+            # Python's refusal of absurdly long integer literals; LookupError
+            # an unknown charset in the Content-Type.
+            return None, web.json_response({"error": "invalid json"}, status=400)
+        if not isinstance(body, dict):
+            return None, web.json_response({"error": "invalid json"}, status=400)
+        return body, None
+
+    def _chat_cog(self):
+        # Looked up on every request, never kept: after `.cog reload chat` an
+        # old reference would hold stale notes and save them over the file.
+        # Same get_cog-not-import coupling as _export_cog.
+        cog = self.bot.get_cog("Chat")
+        if cog is None:
+            return None, web.json_response({"error": "chat unavailable"}, status=503)
+        return cog, None
+
+    def _note_json(self, guild, note: dict) -> dict:
+        return {
+            "id": note["id"],
+            "text": note["text"],
+            "about": self._user_json(guild, note["about"]) if note["about"] is not None else None,
+            "by": self._user_json(guild, note["by"]),
+            "source": note["source"],
+            "ts": self._iso_or_none(note["ts"]),
+        }
+
+    @staticmethod
+    def _iso_or_none(ts) -> str | None:
+        try:
+            return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+        except (OverflowError, OSError, ValueError):
+            return None
 
     def _export_cog(self):
         # Runtime coupling via get_cog, never an import - the same
@@ -1037,8 +1114,8 @@ class WebAPI(commands.Cog):
         except (TypeError, ValueError):
             return web.json_response({"error": "invalid requested_by"}, status=400)
 
-        # Live permission check, see _export_permitted.
-        if not await self._export_permitted(guild, uid):
+        # Live permission check, see _manage_permitted.
+        if not await self._manage_permitted(guild, uid):
             return web.json_response({"error": "not permitted"}, status=403)
 
         # `weeks` is optional and silently clamped by the cog (see Export._clamp_weeks) —
@@ -1081,7 +1158,7 @@ class WebAPI(commands.Cog):
             uid = int(request.query["requested_by"])
         except (KeyError, ValueError):
             return web.json_response({"error": "invalid requested_by"}, status=400)
-        if not await self._export_permitted(guild, uid):
+        if not await self._manage_permitted(guild, uid):
             return web.json_response({"error": "not permitted"}, status=403)
         cog, err = self._export_cog()
         if err:
@@ -1139,6 +1216,173 @@ class WebAPI(commands.Cog):
                 "guild": guild_json,
             })
         return web.json_response({"reminders": entries})
+
+    # --- Manager tier: LLM usage ----------------------------------------------
+
+    @staticmethod
+    def _llm_report(scope, period: str):
+        """cogs.llm's usage report, or None if the helper can't be imported
+        (its SDK is missing). Imported here, not at module level: this cog
+        must load without the Anthropic SDK."""
+        try:
+            from . import llm
+        except Exception:
+            logger.warning("webapi: cogs.llm is unavailable", exc_info=True)
+            return None
+        days = _PERIOD_DAYS.get(period, llm.STATS_KEEP_DAYS)
+        return {"period": period, **llm.usage_report(scope, days)}
+
+    async def _handle_llm_usage(self, request: web.Request):
+        guild, _, err = await self._manager_or_error(request)
+        if err:
+            return err
+        report = self._llm_report(guild.id, self._period_param(request, "month"))
+        if report is None:
+            return web.json_response({"error": "llm unavailable"}, status=503)
+        return web.json_response(report)
+
+    async def _handle_llm_usage_all(self, request: web.Request):
+        # Every guild's figures plus the calls that belong to none: bot owner only.
+        uid = self._int_or_none(request.query.get("requested_by"))
+        if uid is None:
+            return web.json_response({"error": "invalid requested_by"}, status=400)
+        owner_id = await self._resolve_owner_id()
+        if owner_id is None or uid != owner_id:
+            return web.json_response({"error": "not permitted"}, status=403)
+        report = self._llm_report(None, self._period_param(request, "month"))
+        if report is None:
+            return web.json_response({"error": "llm unavailable"}, status=503)
+        for row in report["scopes"]:
+            gid = self._int_or_none(row["scope"])
+            guild = self.bot.get_guild(gid) if gid is not None else None
+            row["guild"] = self._guild_json(guild) if guild is not None else None
+        return web.json_response(report)
+
+    # --- Manager tier: Kurisu's notes -------------------------------------------
+    # The only endpoints besides the export start that change anything. Every
+    # change goes through the Chat cog's mod_* methods (the /memory commands
+    # use the same ones), which log who changed which note - never its text.
+
+    async def _handle_memory(self, request: web.Request):
+        guild, _, err = await self._manager_or_error(request)
+        if err:
+            return err
+        cog, err = self._chat_cog()
+        if err:
+            return err
+        state = cog.memory_state(guild.id)
+        return web.json_response({
+            "enabled": state["enabled"],
+            "note_limit": cog.NOTE_CHAR_LIMIT,
+            "notes": [self._note_json(guild, n) for n in state["notes"]],
+        })
+
+    async def _handle_memory_set(self, request: web.Request):
+        body, err = await self._json_body(request)
+        if err:
+            return err
+        guild, uid, err = await self._manager_or_error(request, body)
+        if err:
+            return err
+        if not isinstance(body.get("enabled"), bool):
+            return web.json_response({"error": "invalid enabled"}, status=400)
+        cog, err = self._chat_cog()
+        if err:
+            return err
+        cog.mod_set_memory(guild.id, uid, body["enabled"], via="web")
+        return web.json_response({"enabled": body["enabled"]})
+
+    async def _handle_note_add(self, request: web.Request):
+        body, err = await self._json_body(request)
+        if err:
+            return err
+        guild, uid, err = await self._manager_or_error(request, body)
+        if err:
+            return err
+        text, about = body.get("text"), body.get("about")
+        if not isinstance(text, str):
+            return web.json_response({"error": "invalid text"}, status=400)
+        if about is not None:
+            # A user id; the member may have left, so it isn't looked up.
+            about = self._int_or_none(about)
+            if about is None or about <= 0:
+                return web.json_response({"error": "invalid about"}, status=400)
+        cog, err = self._chat_cog()
+        if err:
+            return err
+        note, result = cog.mod_add_note(guild.id, uid, text, about, via="web")
+        if note is None:
+            if result == "duplicate":
+                return web.json_response({"error": "duplicate"}, status=409)
+            return web.json_response({"error": "empty text"}, status=400)
+        return web.json_response(self._note_json(guild, note), status=201)
+
+    @staticmethod
+    def _note_id(request: web.Request) -> int | None:
+        try:
+            return int(request.match_info["nid"])
+        except ValueError:
+            return None
+
+    async def _handle_note_edit(self, request: web.Request):
+        body, err = await self._json_body(request)
+        if err:
+            return err
+        guild, uid, err = await self._manager_or_error(request, body)
+        if err:
+            return err
+        nid = self._note_id(request)
+        if nid is None:
+            return web.json_response({"error": "invalid note id"}, status=400)
+        if not isinstance(body.get("text"), str):
+            return web.json_response({"error": "invalid text"}, status=400)
+        cog, err = self._chat_cog()
+        if err:
+            return err
+        note, result = cog.mod_edit_note(guild.id, uid, nid, body["text"], via="web")
+        if note is None:
+            if result == "missing":
+                return web.json_response({"error": "unknown note"}, status=404)
+            return web.json_response({"error": "empty text"}, status=400)
+        return web.json_response(self._note_json(guild, note))
+
+    async def _handle_note_delete(self, request: web.Request):
+        guild, uid, err = await self._manager_or_error(request)
+        if err:
+            return err
+        nid = self._note_id(request)
+        if nid is None:
+            return web.json_response({"error": "invalid note id"}, status=400)
+        cog, err = self._chat_cog()
+        if err:
+            return err
+        if not cog.mod_forget_note(guild.id, uid, nid, via="web"):
+            return web.json_response({"error": "unknown note"}, status=404)
+        return web.json_response({"deleted": 1})
+
+    async def _handle_notes_delete(self, request: web.Request):
+        """Bulk delete: `about=<user id>` for one member's notes, or
+        `all=confirm` for every note of the guild. Exactly one of the two."""
+        guild, uid, err = await self._manager_or_error(request)
+        if err:
+            return err
+        about, everything = request.query.get("about"), request.query.get("all")
+        if (about is None) == (everything is None):
+            return web.json_response({"error": "give about or all"}, status=400)
+        if everything is not None and everything != "confirm":
+            return web.json_response({"error": "all needs confirm"}, status=400)
+        if about is not None:
+            about = self._int_or_none(about)
+            if about is None:
+                return web.json_response({"error": "invalid about"}, status=400)
+        cog, err = self._chat_cog()
+        if err:
+            return err
+        if about is not None:
+            removed = cog.mod_forget_member(guild.id, uid, about, via="web")
+        else:
+            removed = cog.mod_clear_notes(guild.id, uid, via="web")
+        return web.json_response({"deleted": removed})
 
 
 async def setup(bot):

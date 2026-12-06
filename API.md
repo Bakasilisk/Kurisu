@@ -1,10 +1,10 @@
 # Kurisu Web API Specification
 
-Reference for applications consuming the bot's HTTP/JSON API (the `webapi` cog, `cogs/webapi.py`) — read-only except for `POST /api/guilds/{gid}/export`, which starts an on-demand message-export job. The canonical consumer is the [kurisu-web](https://github.com/Bakasilisk/kurisu-web) dashboard, but any server-side application holding an API key can use it.
+Reference for applications consuming the bot's HTTP/JSON API (the `webapi` cog, `cogs/webapi.py`) — read-only except for `POST /api/guilds/{gid}/export`, which starts an on-demand message-export job, and the `/api/guilds/{gid}/memory` endpoints, which manage Kurisu's chat notes. The canonical consumer is the [kurisu-web](https://github.com/Bakasilisk/kurisu-web) dashboard, but any server-side application holding an API key can use it.
 
 ## Overview
 
-- **Protocol:** HTTP/1.1, JSON responses (`application/json`), except the CSV download at `GET /api/guilds/{gid}/export/download` which responds `text/csv`. Every endpoint is `GET` except `POST /api/guilds/{gid}/export`, which starts a background export job — that's the API's only mutating endpoint.
+- **Protocol:** HTTP/1.1, JSON responses (`application/json`), except the CSV download at `GET /api/guilds/{gid}/export/download` which responds `text/csv`. Every endpoint is `GET` except the mutating ones: `POST /api/guilds/{gid}/export`, which starts a background export job, and the note management under `/api/guilds/{gid}/memory` (`PUT`, `POST`, `PATCH`, `DELETE`).
 - **Bind address:** `WEBAPI_HOST`:`WEBAPI_PORT` (defaults `127.0.0.1:8080`). The server binds localhost by default; public exposure is expected to happen via a TLS-terminating reverse proxy (e.g. an `api.` nginx server block).
 - **Availability:** if the `WEBAPI_KEY` environment variable is unset, the server does not start at all. If the bot is running but has recorded no stats yet (`stats.db` missing), endpoints still respond — statistics simply come back as zeros / `null` / empty lists.
 
@@ -27,7 +27,10 @@ Every endpoint carries a documented sensitivity tier, `harmless`, `spicy`, `self
 | `/meta`, `/guilds`, `/overview`, `/growth`, `/top`, `/channels`, `/channels/{cid}`, `/voice`, `/leveling`, `/economy`, `/members/{uid}`, `/members/{uid}/series` | harmless |
 | `/activity`, `/quietest`, `/warnings`, `/security`, `/palantir`, `/verification`, `/moderation`, `/features`, `/export`, `/export/download` | spicy |
 | `/users/{uid}/reminders` | self |
-| `/health` | owner |
+| `/memory`, `/memory/notes`, `/memory/notes/{nid}`, `/guilds/{gid}/llm-usage` | manager |
+| `/health`, `/llm-usage` | owner |
+
+**`manager` is the one tier the API enforces itself.** These endpoints (and the two export endpoints that take `requested_by`) require the acting user's id and check it live against Discord on every request: the bot owner, or a current member of the guild with Manage Server. A consumer must take that id from its own authenticated session, never from user input. `/llm-usage` (all guilds) is checked the same way against the bot owner alone.
 
 Note: `/activity` is tiered **spicy** here by deliberate API-side operator choice, even though the bot's own `.stats activity` command is open to every member in the Discord UI. The two don't have to match — the API's tiering is a separate, intentionally more conservative decision (fine-grained hour×weekday activity patterns are treated as more sensitive in aggregate/API form than a one-off Discord command reply).
 
@@ -47,7 +50,9 @@ Which cogs' data is surfaced through this API, and which are deliberately left o
 | export | yes (spicy) | `POST`/`GET /export` (job start/status) + `GET /export/download` (CSV) — on-demand message export (4 weeks by default, 1–12 selectable via the `weeks` body field), the one endpoint family that returns message content; sourced live from Discord via `channel.history`, never from palantir's cache |
 | reminders | yes (self) | `/users/{uid}/reminders` — a user's own pending reminders only |
 | anilist, triggers, captions, aidetect, trace | no | stateless — nothing persisted |
-| summary, explain, chat | no | rate-limit state (`llm_usage.json`) and chat's notes (`chat_memory.json`) are persisted, visible through `/health` as file size/mtime only; all three appear in `/features` (chat's conversations are in memory only, and its notes are not exposed) |
+| chat | notes (manager) | `/memory` + `/memory/notes` — Kurisu's notes about the server and its members, read and write, through the live Chat cog; conversations are in memory only and never exposed |
+| llm (helper) | yes (manager / owner) | `/guilds/{gid}/llm-usage`, `/llm-usage` — daily token totals per feature and model from `llm_stats.json` with an estimated cost; no content, no user ids |
+| summary, explain | no | rate-limit state (`llm_usage.json`) is persisted, visible through `/health` as file size/mtime only; both appear in `/features` |
 | management | config only (spicy) | `/features` — per-guild `.feature` toggle state, one entry per toggleable cog; global disable state also surfaced |
 | help, webapi | no | infra cogs — nothing persisted worth surfacing |
 | bot / runtime | yes (owner) | `/health` — uptime, gateway latency, per-cog load state, data-file sizes; never file contents |
@@ -78,13 +83,15 @@ Errors are JSON objects with a single `error` string:
 | `401` | `{"error": "unauthorized"}` | missing/invalid `X-API-Key` |
 | `404` | `{"error": "unknown guild"}` | the bot is not in guild `{gid}` (or it isn't cached) |
 | `404` | `{"error": "unknown channel"}` | `/channels/{cid}`: the channel is neither in the guild's cache nor in this guild's recorded stats |
-| `400` | `{"error": "invalid json"}` | export start: the POST body isn't valid JSON |
-| `400` | `{"error": "invalid requested_by"}` | export start/download: `requested_by` (body for start, query string for download) is missing or isn't an integer |
-| `403` | `{"error": "not permitted"}` | export start/download: `requested_by` is neither the bot owner nor a current member with Manage Server in this guild |
+| `400` | `{"error": "invalid json"}` | export start: the POST body isn't valid JSON; memory `POST`/`PUT`/`PATCH`: the body isn't valid JSON or isn't a JSON object |
+| `400` | `{"error": "invalid requested_by"}` | export start/download, memory, llm-usage: `requested_by` (JSON body on `POST`/`PUT`/`PATCH`, query string on `GET`/`DELETE`) is missing or isn't an integer |
+| `403` | `{"error": "not permitted"}` | same endpoints: `requested_by` is neither the bot owner nor a current member with Manage Server in this guild (`/llm-usage`: not the bot owner) |
 | `403` | `{"error": "export disabled"}` | export is disabled for this guild via `.feature disable export` |
 | `409` | `{"error": "already running", "job": {…}}` | export start: a job is already running for this guild |
 | `500` | `{"error": "internal error"}` | unhandled server error (details in the bot log) |
 | `503` | `{"error": "export unavailable"}` | the `export` cog isn't loaded |
+| `503` | `{"error": "chat unavailable"}` | memory endpoints: the `chat` cog isn't loaded |
+| `503` | `{"error": "llm unavailable"}` | llm-usage: the LLM helper can't be imported (Anthropic SDK missing) |
 
 Note: requesting stats for a **user** the bot doesn't know is *not* an error — see `/members/{uid}` below.
 
@@ -709,6 +716,88 @@ A user's own pending (not-yet-fired) reminders.
 - **Errors:** `400 {"error": "invalid user id"}` for a non-integer `{uid}`, mirroring `/members/{uid}`'s parsing. An unknown `{uid}` (the bot has never seen this user) or a user with no pending reminders is **not** an error — both return `{"reminders": []}`, the same "absence isn't an error" semantics `/members/{uid}` uses for stats. The guild-specific error rows (`400 invalid guild id`, `404 unknown guild`) don't apply — this endpoint has no `{gid}`.
 
 ---
+
+### GET `/api/guilds/{gid}/llm-usage`
+
+**Tier: manager.** What the Claude-backed features cost in this guild, estimated from counted tokens.
+
+Query: `requested_by` (required, see the manager tier), `period` = `week` | `month` (default) | `year` | `all` (everything on file, 400 days at most).
+
+```json
+{
+  "period": "month",
+  "since": "2026-12-07",
+  "days": [
+    {"day": "2026-12-07", "cost": 0.4312, "calls": 41, "failed": 1, "input": 81234, "output": 9120, "cache_read": 40112, "cache_write": 6021, "searches": 4}
+  ],
+  "features": [
+    {"feature": "Chat", "model": "claude-opus-5-5", "cost": 0.3101, "calls": 30, "failed": 1, "input": 51234, "output": 7120, "cache_read": 40112, "cache_write": 6021, "searches": 4}
+  ],
+  "totals": {"cost": 0.4312, "unpriced": false, "calls": 41, "failed": 1, "input": 81234, "output": 9120, "cache_read": 40112, "cache_write": 6021, "searches": 4}
+}
+```
+
+- Counting starts when the bot first runs a version that has it; `since` is the first UTC day on file with data for this guild (`null` if none), independent of `period`. Nothing is backfilled.
+- `days` lists only UTC days with data, oldest first. `features` has one row per feature **and serving model**, most expensive first; `feature` is the caller's log name (`Chat`, `Summary`, `Catchup`, `Explain`, `Stats/Wrapped`, `Cerberus/assess`; `Reminders` only in `/api/llm-usage`, under `"global"`).
+- `cost` is USD, list price, computed at request time from a price table in `cogs/llm.py` — an estimate, not an invoice. A model without a known price (e.g. one a server-side fallback answered with) has `cost: null`, contributes nothing to the sums, and sets `totals.unpriced`.
+- `calls` counts finished requests of a feature, `failed` those that produced no usable answer. A failed call may carry no tokens: a timeout reports none, and neither does a structured answer (Wrapped, Cerberus, reminders) that fails validation, although it was billed — so the estimate runs slightly low when calls fail. `input` excludes cached tokens (`cache_read`, `cache_write`). `searches` are web searches.
+- `503 {"error": "llm unavailable"}` if the helper can't be imported.
+
+### GET `/api/llm-usage`
+
+**Tier: owner**, enforced: `requested_by` must be the bot owner. Same shape and query as above, over every guild plus the calls that belong to none (natural-language reminders), with one more key:
+
+```json
+"scopes": [
+  {"scope": "123456789012345678", "guild": {"id": "123456789012345678", "name": "Example", "icon": null}, "cost": 0.4312, "calls": 41, "failed": 1, "input": 81234, "output": 9120, "cache_read": 40112, "cache_write": 6021, "searches": 4},
+  {"scope": "global", "guild": null, "cost": 0.0021, "calls": 9, "failed": 0, "input": 4100, "output": 610, "cache_read": 0, "cache_write": 0, "searches": 0}
+]
+```
+
+`guild` is `null` for `"global"` and for a guild the bot has left.
+
+### GET `/api/guilds/{gid}/memory`
+
+**Tier: manager.** Kurisu's chat notes for this guild. Query: `requested_by` (required).
+
+```json
+{
+  "enabled": true,
+  "note_limit": 200,
+  "notes": [
+    {"id": 14, "text": "Only drinks Dr Pepper.", "about": {"id": "…", "name": "Rin", "avatar": "…"}, "by": {"id": "…", "name": "Rin", "avatar": "…"}, "source": "auto", "ts": "2026-12-06T18:02:11+00:00"}
+  ]
+}
+```
+
+- `notes` is newest first (`ts` is `null` only for a note whose stored time is unusable). `about` is the member the note is about, or `null` for a note about the server; `by` is the member whose message produced it (`source: "auto"`, written by Kurisu) or the mod who entered or last edited it (`source: "mod"`). Both are [user objects](#shared-objects); someone who left has `name: "Unknown"`.
+- `enabled: false` means she neither reads nor takes notes; the stored ones are kept.
+- `503 {"error": "chat unavailable"}` if the `chat` cog isn't loaded (all memory endpoints).
+
+### PUT `/api/guilds/{gid}/memory`
+
+**Tier: manager.** Body `{"requested_by": "<uid>", "enabled": true|false}` → `{"enabled": …}`. `400 {"error": "invalid enabled"}` unless `enabled` is a JSON boolean.
+
+### POST `/api/guilds/{gid}/memory/notes`
+
+**Tier: manager.** Body `{"requested_by": "<uid>", "text": "…", "about": "<uid>" | null}`. `about` is a user id, not checked for membership (omit or `null` for the server). The text is cleaned like every note (one line, mentions and tags defused) and cut to `note_limit` characters.
+
+- `201` with the stored note object.
+- `400 {"error": "invalid text"}` / `{"error": "empty text"}` / `{"error": "invalid about"}`, `409 {"error": "duplicate"}` if the same text about the same subject exists.
+
+### PATCH `/api/guilds/{gid}/memory/notes/{nid}`
+
+**Tier: manager.** Body `{"requested_by": "<uid>", "text": "…"}` → the note object; it now has `source: "mod"` and `by` = the requester. `404 {"error": "unknown note"}`, `400` for a non-integer `{nid}` (`invalid note id`) or an unusable text.
+
+### DELETE `/api/guilds/{gid}/memory/notes/{nid}`
+
+**Tier: manager.** Query `requested_by`. → `{"deleted": 1}`, or `404 {"error": "unknown note"}`. Note ids are never reused.
+
+### DELETE `/api/guilds/{gid}/memory/notes`
+
+**Tier: manager.** Bulk delete, query `requested_by` plus exactly one of `about=<uid>` (every note about that user, also one who left) or `all=confirm` (every note of the guild). → `{"deleted": <count>}`. `400` if neither or both are given, or `all` isn't the literal `confirm`.
+
+Every memory change is logged by the bot with the guild and `requested_by`, plus the note id (add, edit, delete), the number of notes removed (bulk delete) or the new state (on/off) — never the note text.
 
 ## Data notes
 
