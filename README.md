@@ -498,8 +498,9 @@ also stays used when the answer then fails: after a search has run, or when the 
 answered with nothing, or timed out. Once the 40 are used up she answers without searching and
 says so when she would have needed to.
 
-One image per question is passed along (the first usable, non-spoilered attachment); it is only
-looked at for that question. Not available in age-restricted channels, nor where Kurisu can't
+One image per question is passed along (the first usable, non-spoilered attachment). She keeps
+seeing the newest 4 images of a conversation in later answers; older ones she only knows were
+there. Like the conversation itself, they are held in memory only. Not available in age-restricted channels, nor where Kurisu can't
 tell whether a channel is one (for example a thread whose parent channel she hasn't cached).
 
 Conversations are kept in memory only and are never written to disk: a bot restart or
