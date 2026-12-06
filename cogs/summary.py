@@ -906,6 +906,15 @@ class Summary(commands.Cog):
 
                 decline = catchup_decline_message(len(entries), len(addressed), anchor, now, hit_limit)
                 if decline is not None:
+                    # Numbers only, no content: enough to tell "really quiet" from
+                    # "the scan saw nothing" when someone reports a wrong decline.
+                    logger.info(
+                        "Catchup: declined for user %s in channel %s (scanned %d newer, %d renderable, "
+                        "%d addressed, anchor=%s, hit_limit=%s, window starts %s)",
+                        user_id, ctx.channel.id, len(newer), len(entries), len(addressed),
+                        anchor.created_at.isoformat() if anchor is not None else None,
+                        hit_limit, (now - CATCHUP_LOOKBACK).isoformat(),
+                    )
                     await self._reply(ctx, decline)
                     return
 
