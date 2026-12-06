@@ -80,27 +80,27 @@ class Triggers(commands.Cog):
             return
 
         content = message.content.lower()
-        # The two lines spoken as Kurisu stay out of a message the chat cog
-        # answers itself (`.ask`, or a reply to one of her answers): she
-        # reacts to the nickname there in her own words.
-        in_voice = "kurisutina" in content or "kurisu stimmt mir zu" in content
-        if in_voice:
-            chat = self.bot.get_cog("Chat")
-            if chat is not None and await chat.will_answer(message):
-                in_voice = False
+        kurisutina = "kurisutina" in content
+        # "horny" as a whole word (case-insensitive) — not inside e.g. "thorny"
+        horny = bool(HORNY_PATTERN.search(message.content))
+        agrees = "kurisu stimmt mir zu" in content
+        if not (kurisutina or horny or agrees):
+            return
 
-        # Check if "kurisutina" is in the message content (case-insensitive)
-        if in_voice and "kurisutina" in content:
-            # Reply with "Hör auf mich Kurisutina zu nennen" in cursive (italics), and "Kurisutina" in bold as well
-            response = "*Hör auf mich* ***Kurisutina*** *zu nennen!*"
-            await message.reply(response)
+        # A message the chat cog answers itself (`.ask`, or a reply to one of
+        # her answers) gets no trigger line next to that answer.
+        chat = self.bot.get_cog("Chat")
+        if chat is not None and await chat.will_answer(message):
+            return
 
-        # Check if "horny" appears as a whole word (case-insensitive) — not inside e.g. "thorny"
-        if HORNY_PATTERN.search(message.content):
+        if kurisutina:
+            # "Hör auf mich Kurisutina zu nennen" in italics, "Kurisutina" in bold as well
+            await message.reply("*Hör auf mich* ***Kurisutina*** *zu nennen!*")
+
+        if horny:
             await message.reply(f"{message.author.mention} ist Horny!")
 
-        # Check if "kurisu stimmt mir zu" is in the message content (case-insensitive)
-        if in_voice and "kurisu stimmt mir zu" in content:
+        if agrees:
             await message.reply("Wie kommst du darauf, dass ich dir zustimme?!")
 
 

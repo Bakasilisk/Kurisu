@@ -70,8 +70,8 @@ Auto-replies on every message:
 - "horny" (case-insensitive, whole word): "`@user` ist Horny!"
 - "kurisu stimmt mir zu" (case-insensitive): "Wie kommst du darauf, dass ich dir zustimme?!"
 
-The "kurisutina" and "kurisu stimmt mir zu" replies stay out of a message that [Chat](#chat)
-answers itself (`.ask …`, or a reply to one of her answers) — she reacts there in her own words.
+None of them fires on a message that [Chat](#chat) answers itself (`.ask …`, or a reply to one
+of her answers) — she reacts there in her own words.
 
 | Command | Does |
 |---|---|

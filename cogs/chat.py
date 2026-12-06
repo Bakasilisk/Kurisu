@@ -549,7 +549,7 @@ class Chat(commands.Cog):
     async def will_answer(self, message) -> bool:
         """Whether this message is a question to her (`.ask ...`, or a reply to
         one of her live answers). For other cogs — triggers uses it to keep its
-        "Kurisutina" line from landing next to her own answer."""
+        auto-replies from landing next to her own answer."""
         if message.guild is None or message.author.bot:
             return False
         if not cog_enabled(self.bot, message.guild.id, "chat"):
