@@ -83,7 +83,7 @@ _HEALTH_JSON_FILES = (
     "xp.json", "messages.json", "leveling_exclude.json",
     "economy.json", "cerberus.json", "verification.json",
     "management.json", "palantir.json", "palantir_messages.json",
-    "reminders.json", "tickets.json", "llm_usage.json",
+    "reminders.json", "tickets.json", "llm_usage.json", "chat_memory.json",
 )
 
 

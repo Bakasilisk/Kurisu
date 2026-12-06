@@ -486,12 +486,45 @@ such an answer by working the question into her first sentence, in her own words
 can follow, and says briefly what an attached image shows. **Reply to her answer to keep
 talking** — anyone can, not just the person who asked. A conversation holds up to 8 questions and
 their answers; after that she asks for a fresh `/ask`. Replying to an older answer branches off
-from that point. Her answers ping nobody. She doesn't remember earlier conversations.
+from that point. Her answers ping nobody. Between conversations she remembers only her notes
+(see Memory below).
 
 **Channel context.** When a conversation starts (`/ask` or `.ask`, not a reply), she reads the
 last 30 messages of the channel from the past two hours, text only, so a question like "what do
 you think of that?" makes sense to her. Other bots' messages are left out. Without the Read
 Message History permission she answers without it.
+
+**Memory.** Kurisu keeps short notes (up to 200 characters each) about the server and about
+individual members, and takes them herself: at most one per answer, and only from what a member
+said about themselves in their own message, or about the server. She is told to keep it harmless
+(preferences, nicknames, running jokes) and to leave out health, politics, religion, sexuality,
+money, addresses, real names and anything about third parties; that is an instruction to the
+model, not a filter, so mods should look at the list now and then. What the code itself
+guarantees is narrower: a note filed under a member can only come from that member's own
+message. A note filed under the server can still mention someone, or be nonsense a member
+talked her into. At most 5 notes per member
+per 24 hours are taken from one member's messages. There is no limit on how many notes are
+kept and nothing is deleted automatically.
+
+When a conversation starts she is given every note about the server and about the members
+taking part (the asker, the authors in the channel context, and anyone who replies later) and
+decides herself which ones matter. She uses them in her public answers; she is told not to
+recite them on request. Mods (Manage Server, bot owner) manage the notes:
+
+| Command | Description |
+|---|---|
+| `memory` | Whether memory is on and how many notes there are |
+| `memory list [member] [page]` | Show the notes with number, subject, origin and date. Slash only, so only you see them |
+| `memory add [member] <text>` | Enter a note about the server, or about a member (on `.`, mention them or give their ID) |
+| `memory edit <number> <text>` | Replace a note's text |
+| `memory forget <number>` | Delete one note |
+| `memory forget-member <member>` | Delete every note about one member (`.memory forget-member <ID>` also works for someone who left) |
+| `memory clear confirm` | Delete all notes of this server |
+| `memory off` / `memory on` | Stop or resume reading and taking notes; existing notes are kept |
+
+Numbers are never reused. A change applies to conversations started afterwards; a running one
+keeps the notes it started with. Notes are stored unencrypted in `chat_memory.json`, per server, each with the Discord user ID
+it is about, and stay until a mod deletes them, also after the member leaves.
 
 **Web search.** When a question needs current facts (weather, news, prices, …), she may search
 the web for it — normally once per question, and she decides herself whether it is needed. The
@@ -508,7 +541,8 @@ seeing the newest 4 images of a conversation in later answers; older ones she on
 there. Like the conversation itself, they are held in memory only. Not available in age-restricted channels, nor where Kurisu can't
 tell whether a channel is one (for example a thread whose parent channel she hasn't cached).
 
-Conversations are kept in memory only and are never written to disk: a bot restart or
+Conversations themselves are kept in memory only and are never written to disk (her notes are
+the one thing that outlives them): a bot restart or
 `.cog reload chat` ends every open conversation, an answer older than 24 hours can no longer be
 continued, and a reply to such an answer is simply ignored.
 
@@ -521,8 +555,9 @@ answered (limit reached, conversation full, the service is down), she says so at
 `assets/chat/persona.md`; edit it and restart (or `.cog reload chat`) to change how she sounds.
 Can be disabled per server with `.feature disable chat`. Note: a search sends her query to
 Anthropic's web search, and using chat at all sends the question, the attached image, the asker's
-display name, the conversation so far and the recent channel messages described above (with
-their authors' display names) to the Anthropic API.
+display name, the conversation so far, the recent channel messages described above (with
+their authors' display names) and her notes about the server and the members taking part to the
+Anthropic API.
 
 ### Reminders
 
@@ -728,6 +763,7 @@ manual setup needed:
 | `cerberus.json` | Cerberus config, including active lockdown state |
 | `palantir.json`, `palantir_messages.json` | Palantir config, message cache |
 | `management.json` | Unloaded extensions, per-guild feature toggles |
+| `chat_memory.json` | Kurisu's chat notes about each server and its members |
 | `llm_usage.json` | Rate-limit state of the Claude-backed features (summary, explain, reminders, wrapped, catchup, chat) |
 | `reminders.json` | Pending reminders |
 | `tickets.json` | Ticket channel per server, open/closed tickets with transcripts |
