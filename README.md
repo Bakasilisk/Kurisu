@@ -175,7 +175,7 @@ and member joins/leaves — in a local SQLite database (`stats.db`, path configu
 to 5, capped at 25.
 
 `stats wrapped` / `stats serverwrapped` are a Spotify-Wrapped-style yearly recap, in German with
-Kurisu commenting on each page. With an `ANTHROPIC_API_KEY` configured, Claude (`claude-opus-5-5`)
+Kurisu commenting on each page. With an `ANTHROPIC_API_KEY` configured, Claude (`claude-fable-5-2`, on trial)
 writes those comments for the member's actual numbers, in the voice of the hand-written variants
 in `assets/wrapped/lines.json`. Sent to the Anthropic API are aggregate numbers, the member's
 display name or the server name, and the names and IDs of the story's top channels (and, for the

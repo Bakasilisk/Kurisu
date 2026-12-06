@@ -195,9 +195,11 @@ WRAPPED_COLOR = discord.Color.from_rgb(165, 32, 58)
 WRAPPED_STREAK_HIGH = 14  # days in a row for the "high" streak comment
 
 # Claude-written comments (deferred-config convention: module constants).
-WRAPPED_LLM_MODEL = llm.MODEL_SMART
+# On trial since 2026-12-06: Fable instead of llm.MODEL_SMART. It is slower,
+# hence the longer timeout (30s before); to go back, restore both lines.
+WRAPPED_LLM_MODEL = llm.MODEL_BEST
 WRAPPED_LLM_EFFORT = "medium"
-WRAPPED_LLM_TIMEOUT = 30  # seconds, wall-clock; past it the story goes static
+WRAPPED_LLM_TIMEOUT = 60  # seconds, wall-clock; past it the story goes static
 # Thinking is always on for this model and shares this budget with the
 # ~7 short comments; a truncated reply would mean static text every time.
 WRAPPED_LLM_MAX_TOKENS = 8000

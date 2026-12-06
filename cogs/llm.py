@@ -32,6 +32,18 @@ logger = logging.getLogger(__name__)
 # Deferred-config convention: module constants, no live config command.
 MODEL_SMART = "claude-opus-5-5"
 MODEL_FAST = "claude-haiku-5-5"
+# The most capable (and slowest, priciest) model; on trial for stats' Wrapped.
+MODEL_BEST = "claude-fable-5-2"
+
+# These models run safety classifiers that can decline a harmless request
+# (stop_reason "refusal"). With server-side fallbacks the API re-runs a
+# declined request on the model Anthropic recommends for that case, inside
+# the same call. Haiku has no server-side fallback, so it isn't listed.
+_FALLBACK_MODELS = frozenset({MODEL_SMART, MODEL_BEST})
+_FALLBACK_BETA = "server-side-fallback-2026-07-01"
+# Flipped off for the rest of the process if the API rejects the fallback
+# request shape, so a beta that is unavailable can't take every feature down.
+_fallbacks_enabled = True
 API_TIMEOUT_SECONDS = 60.0
 
 class LLMUnavailable(Exception):
@@ -161,11 +173,39 @@ async def _ask(*, model, system, content, messages, max_tokens, effort, schema, 
     if tools:
         kwargs["tools"] = tools
 
-    async def request():
+    async def send():
+        """One API request, with server-side fallbacks where the model has
+        them. If that request shape is rejected, fallbacks are switched off
+        for the process and the request goes out once more without them."""
+        global _fallbacks_enabled
+        if _fallbacks_enabled and model in _FALLBACK_MODELS:
+            extra = dict(betas=[_FALLBACK_BETA], fallbacks="default")
+            try:
+                if schema is not None:
+                    return await client.beta.messages.parse(output_format=schema, **kwargs, **extra)
+                return await client.beta.messages.create(**kwargs, **extra)
+            except anthropic.BadRequestError:
+                logger.warning(
+                    "%s: request with server-side fallbacks was rejected; retrying without",
+                    log_name, exc_info=True,
+                )
+            # A 400 can also mean the request itself is bad (it then fails
+            # again right here, as it always did). Only when the plain
+            # request goes through was the fallback shape the problem.
+            response = await plain()
+            _fallbacks_enabled = False
+            logger.warning("%s: server-side fallbacks are off until restart", log_name)
+            return response
+        return await plain()
+
+    async def plain():
         if schema is not None:
             return await client.messages.parse(output_format=schema, **kwargs)
-        response = await client.messages.create(**kwargs)
-        if not tools:
+        return await client.messages.create(**kwargs)
+
+    async def request():
+        response = await send()
+        if schema is not None or not tools:
             return response
         # A server-tool turn can come back paused: send it again with the
         # paused response appended, unchanged, and the API resumes it.
@@ -175,7 +215,7 @@ async def _ask(*, model, system, content, messages, max_tokens, effort, schema, 
             if response.stop_reason != "pause_turn":
                 break
             kwargs["messages"] = [*kwargs["messages"], {"role": "assistant", "content": response.content}]
-            response = await client.messages.create(**kwargs)
+            response = await send()
             searched[0] += _web_search_requests(response)
         return response
 
@@ -241,9 +281,13 @@ async def _ask(*, model, system, content, messages, max_tokens, effort, schema, 
             raise LLMUnavailable("empty")
 
     usage = response.usage
+    served_by = getattr(response, "model", None) or model
+    if served_by != model:
+        logger.warning("%s: %s declined, answered by fallback model %s", log_name, model, served_by)
     last_usage.clear()
     last_usage.update(
         model=model,
+        served_by=served_by,
         input_tokens=usage.input_tokens,
         output_tokens=usage.output_tokens,
         cache_read_input_tokens=usage.cache_read_input_tokens or 0,
@@ -253,7 +297,7 @@ async def _ask(*, model, system, content, messages, max_tokens, effort, schema, 
         last_usage.update(web_search_requests=searched[0], web_sources=_web_sources(response))
     logger.info(
         "%s: model=%s input_tokens=%d output_tokens=%d",
-        log_name, model, usage.input_tokens, usage.output_tokens,
+        log_name, served_by, usage.input_tokens, usage.output_tokens,
     )
     return result
 
