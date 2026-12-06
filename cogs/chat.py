@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 
 # Deferred-config convention: module constants, no live config command.
 MODEL = llm.MODEL_SMART
-CHAT_EFFORT = "low"
+CHAT_EFFORT = "medium"
 # Thinking counts toward max_tokens, so this is well above the reply length the
 # rules ask for; the reply itself is kept short by CHAT_RULES, not by this cap.
 CHAT_MAX_TOKENS = 2000
