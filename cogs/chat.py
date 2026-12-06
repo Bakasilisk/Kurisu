@@ -675,6 +675,21 @@ class Chat(commands.Cog):
         self._last_notice[key] = now
         await self._reply(ctx, text)
 
+    def notes_for(self, guild_id: int, people: dict) -> str:
+        """The <notes> block about the server and `people` ({user id: display
+        name}) for another feature's request (summary, catch-up), or "" if
+        memory is off here or there is nothing to say. Read-only."""
+        memory = guild_memory(self._memory, guild_id)
+        if not memory["enabled"]:
+            return ""
+        notes = candidate_notes(memory, people)
+        if not notes:
+            return ""
+        block, cut = notes_block(notes, people)
+        if cut:
+            logger.warning("Chat: notes for a request in guild %s hit the size ceiling", guild_id)
+        return block
+
     def _save_memory(self) -> None:
         save_json_atomic(MEMORY_FILE, self._memory)
 
@@ -1129,6 +1144,57 @@ class Chat(commands.Cog):
     async def memory_off(self, ctx):
         """Stop Kurisu from reading and taking notes on this server (existing notes are kept)."""
         await self._set_memory(ctx, False)
+
+    # --- Memory commands (everyone, about themselves) ---------------------------
+
+    @commands.hybrid_group(
+        name="mynotes", invoke_without_command=True, fallback="show", case_insensitive=True,
+        description="What Kurisu has noted about you on this server (only you see it).",
+    )
+    @commands.guild_only()
+    async def mynotes(self, ctx):
+        """What Kurisu has noted about you on this server. Slash only, so only you see it."""
+        if ctx.interaction is None:
+            await self._mod_reply(ctx, "Use `/mynotes` — there only you see your notes.")
+            return
+        notes = [n for n in guild_memory(self._memory, ctx.guild.id)["notes"] if n["about"] == ctx.author.id]
+        if not notes:
+            await self._mod_reply(ctx, "I have no notes about you here.")
+            return
+        lines = [f"`#{n['id']}` {n['text']}" for n in sorted(notes, key=lambda n: n["id"])]
+        pages = pack_pages(lines)
+        more = f"\n\n…and more. Showing the first of {len(pages)} pages." if len(pages) > 1 else ""
+        await self._mod_reply(
+            ctx,
+            f"{pages[0]}{more}\n\n`/mynotes forget` deletes one by its number, or `all` of them.",
+        )
+
+    @mynotes.command(name="forget", description="Delete a note Kurisu has about you, or all of them.")
+    @commands.guild_only()
+    @app_commands.describe(which='The note\'s number from /mynotes, or "all".')
+    async def mynotes_forget(self, ctx, which: str):
+        """Delete one of the notes about you by its number, or `all` of them."""
+        memory = guild_memory(self._memory, ctx.guild.id)
+        mine = [n for n in memory["notes"] if n["about"] == ctx.author.id]
+        which = which.strip().lstrip("#").casefold()
+        if which == "all":
+            doomed = mine
+        elif which.isdigit():
+            # Only among the member's own: someone else's number is "not yours".
+            doomed = [n for n in mine if n["id"] == int(which)]
+        else:
+            await self._mod_reply(ctx, "Give me a note's number from `/mynotes`, or `all`.")
+            return
+        if not doomed:
+            await self._mod_reply(ctx, "I have no such note about you.")
+            return
+        memory["notes"] = [n for n in memory["notes"] if n not in doomed]
+        self._save_memory()
+        logger.info(
+            "Chat: %d notes about user %s deleted by themselves in guild %s",
+            len(doomed), ctx.author.id, ctx.guild.id,
+        )
+        await self._mod_reply(ctx, f"Deleted {len(doomed)} of my notes about you.")
 
     async def will_answer(self, message) -> bool:
         """Whether this message is a question to her (`.ask ...`, or a reply to

@@ -422,7 +422,8 @@ timeout) is. The embed's footer shows usage as `N/10 (24h)` for non-exempt runs 
 model that answered. Only one summary can run per channel at a time, plus a
 60-second per-channel cooldown. Can be disabled per server with `.feature disable summary` (which
 also disables [Catchup](#catchup)). Note:
-invoking it sends the channel's recent content to the Anthropic API, and each call costs a few
+invoking it sends the channel's recent content (and, if chat memory is on, Kurisu's notes about
+the server and the members in it, see [Chat](#chat)) to the Anthropic API, and each call costs a few
 cents.
 
 Images are part of the summary: the newest up to 6 images in the window are sent to the model
@@ -458,7 +459,7 @@ none from spoilers or age-restricted channels).
 
 Powered by `claude-opus-5-5`; requires `ANTHROPIC_API_KEY`. It is part of the summary feature, so
 `.feature disable summary` turns it off too. Note: like `/summary`, invoking it sends the
-channel's recent content to the Anthropic API, and each call costs a few cents.
+channel's recent content and the matching chat notes to the Anthropic API, and each call costs a few cents.
 
 ### Explain
 
@@ -522,9 +523,22 @@ recite them on request. Mods (Manage Server, bot owner) manage the notes:
 | `memory clear confirm` | Delete all notes of this server |
 | `memory off` / `memory on` | Stop or resume reading and taking notes; existing notes are kept |
 
+Every member can look at and delete what she has noted about them:
+
+| Command | Description |
+|---|---|
+| `mynotes` | The notes about you on this server. Slash only, so only you see them |
+| `mynotes forget <number\|all>` | Delete one of the notes about you, or all of them |
+
+`/summary` and `/catchup` read the notes too, when chat and its memory are on: the notes about
+the server and about the members who wrote in the summarised stretch go along, only so that
+nicknames and running jokes are understood. They never create notes, and the summary is told
+not to repeat them.
+
 Numbers are never reused. A change applies to conversations started afterwards; a running one
-keeps the notes it started with. Notes are stored unencrypted in `chat_memory.json`, per server, each with the Discord user ID
-it is about, and stay until a mod deletes them, also after the member leaves.
+keeps the notes it started with. Notes are stored unencrypted in `chat_memory.json`, per server,
+each with the Discord user ID it is about, and stay until a mod or the member deletes them, also
+after the member leaves.
 
 **Web search.** When a question needs current facts (weather, news, prices, …), she may search
 the web for it — normally once per question, and she decides herself whether it is needed. The
