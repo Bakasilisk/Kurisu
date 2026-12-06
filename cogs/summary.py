@@ -1,12 +1,9 @@
 import logging
-import os
 import re
 import time
 from datetime import datetime, timedelta, timezone
 
-import anthropic
 import discord
-from anthropic import AsyncAnthropic
 from discord import app_commands
 from discord.ext import commands
 
@@ -28,7 +25,6 @@ CUSTOM_MESSAGE_LIMIT = 500
 MIN_MESSAGES = 5
 MAX_MESSAGE_CHARS = 500
 MAX_TOKENS = 6000
-API_TIMEOUT_SECONDS = 60.0
 COOLDOWN_SECONDS = 60
 EMBED_DESC_LIMIT = 4096
 # Defensive cap on the whole transcript, independent of MESSAGE_LIMIT *
@@ -126,7 +122,8 @@ CATCHUP_GUILD_LIMIT = 50
 CATCHUP_WINDOW_SECONDS = 24 * 60 * 60
 # Failures where the request reached the model, so the call was (or may have
 # been) billed: these keep their quota entry. Every other failure is refunded.
-CATCHUP_BILLED_REASONS = frozenset({"refusal", "empty", "timeout"})
+# Shared by /summary and /catchup.
+BILLED_REASONS = frozenset({"refusal", "empty", "timeout"})
 # Prefix on transcript lines that mention the caller or reply to them.
 ADDRESSED_MARKER = "[→ an dich]"
 # Cap on the separate <addressed_to_you> block (newest kept).
@@ -306,7 +303,7 @@ def build_catchup_content(preamble: str, body: str, images: list[dict] | None = 
     return [{"type": "text", "text": preamble}, *content]
 
 
-def _catchup_failure_message(reason: str) -> str:
+def _llm_failure_message(reason: str) -> str:
     if reason == "rate_limited":
         return RATE_LIMITED_MESSAGE
     if reason == "auth":
@@ -405,10 +402,6 @@ def prefix_requires_mod():
 class Summary(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        # bot.py's .env loader has already populated os.environ by the time
-        # cogs load, so a one-time read here (aidetect precedent) is safe.
-        self.api_key = os.environ.get("ANTHROPIC_API_KEY")
-        self._client: AsyncAnthropic | None = None
         self._in_progress: set[int] = set()  # channel IDs with a summary in flight
         self.data = load_json(SUMMARY_FILE)
         self.catchup_quota = llm.RollingQuota("catchup")
@@ -416,10 +409,6 @@ class Summary(commands.Cog):
 
     def _save(self):
         save_json_atomic(SUMMARY_FILE, self.data)
-
-    async def cog_unload(self):
-        if self._client is not None:
-            await self._client.close()
 
     async def cog_check(self, ctx):
         return ctx.guild is None or cog_enabled(self.bot, ctx.guild.id, "summary")
@@ -447,12 +436,7 @@ class Summary(commands.Cog):
         raise error
 
     def _configured(self) -> bool:
-        return bool(self.api_key)
-
-    def _get_client(self) -> AsyncAnthropic:
-        if self._client is None:
-            self._client = AsyncAnthropic(api_key=self.api_key, timeout=API_TIMEOUT_SECONDS, max_retries=1)
-        return self._client
+        return llm.configured()
 
     # --- Rate limiting (persisted) -----------------------------------------------
     # Shape: {"<guild_id>": [["<user_id>", epoch_seconds_float], ...]} — one list
@@ -743,45 +727,28 @@ class Summary(commands.Cog):
                 body, images = await self._render_with_images(entries, kept, llm.channel_is_nsfw(ctx.channel))
                 content = build_request_content(body, images)
 
-                # Most-specific-first: AuthenticationError and RateLimitError are
-                # both APIStatusError subclasses, so they must be caught before it.
+                # Through the shared helper, like /catchup: its error mapping,
+                # its fallback when the model's safety filter declines, and
+                # the same rule for what a failure costs.
                 try:
-                    response = await self._get_client().messages.create(
+                    text = await llm.ask(
                         model=MODEL,
-                        max_tokens=MAX_TOKENS,
-                        output_config={"effort": "medium"},
                         system=SYSTEM_PROMPT,
-                        messages=[{"role": "user", "content": content}],
+                        content=content,
+                        max_tokens=MAX_TOKENS,
+                        effort="medium",
+                        log_name="Summary",
                     )
-                except anthropic.AuthenticationError:
-                    logger.error("Summary: Anthropic authentication failed", exc_info=True)
-                    await self._reply(ctx, AUTH_FAILED_MESSAGE)
+                except llm.LLMUnavailable as e:
+                    # A request that reached the model counts against quota
+                    # even with nothing usable back; the rest is refunded.
+                    counted = e.reason in BILLED_REASONS
+                    logger.warning("Summary: no summary for channel %s (%s)", ctx.channel.id, e.reason)
+                    await self._reply(ctx, _llm_failure_message(e.reason))
                     return
-                except anthropic.RateLimitError:
-                    logger.warning("Summary: Anthropic rate-limited", exc_info=True)
-                    await self._reply(ctx, RATE_LIMITED_MESSAGE)
-                    return
-                except anthropic.APIStatusError:
-                    logger.error("Summary: Anthropic API error", exc_info=True)
-                    await self._reply(ctx, SERVICE_FAILED_MESSAGE)
-                    return
-                except anthropic.APIConnectionError:
-                    # Covers timeouts too (API_TIMEOUT_SECONDS on the client).
-                    logger.error("Summary: Anthropic connection error", exc_info=True)
-                    await self._reply(ctx, SERVICE_FAILED_MESSAGE)
-                    return
-
-                # content[0] can be a thinking block, so join every text block
-                # instead of indexing the first one.
-                text = "".join(block.text for block in response.content if block.type == "text")
-                if not text or response.stop_reason == "refusal":
-                    logger.error(
-                        "Summary: empty or refused response (stop_reason=%s) in channel %s",
-                        response.stop_reason,
-                        ctx.channel.id,
-                    )
-                    await self._reply(ctx, SERVICE_FAILED_MESSAGE)
-                    return
+                # Read right away (nothing runs in between): the model that
+                # actually answered, which differs after a fallback.
+                served_by = llm.last_usage.get("served_by") or MODEL
 
                 # The API cost was incurred — this run counts against quota
                 # from here on, even if delivery below fails.
@@ -789,7 +756,8 @@ class Summary(commands.Cog):
 
                 quota = f"{len(runs)}/{GUILD_DAILY_LIMIT} (24h)" if not exempt else None
                 embed = self._build_embed(
-                    text, kept, len(lines) - kept, hours, limit, quota=quota, images=len(images)
+                    text, kept, len(lines) - kept, hours, limit, quota=quota, images=len(images),
+                    model=served_by,
                 )
 
             try:
@@ -800,11 +768,11 @@ class Summary(commands.Cog):
                 logger.warning("Summary: failed to deliver reply in channel %s", ctx.channel.id, exc_info=True)
         finally:
             self._in_progress.discard(ctx.channel.id)
-            # Roll back the reservation if it was never counted (a failure
-            # before/around the API call) — an Anthropic failure must not burn
-            # quota. A successful response whose *delivery* fails still counts,
-            # since the API cost was incurred. Known trade-off: a bot crash
-            # mid-call leaves the reservation in place (no quota refund).
+            # Roll back the reservation if it was never counted: a failure
+            # before the request reached the model (see BILLED_REASONS for the
+            # ones that do count). A successful response whose *delivery*
+            # fails still counts, since the API cost was incurred. Known
+            # trade-off: a bot crash mid-call leaves the reservation in place.
             if reservation is not None and not counted:
                 if reservation in runs:
                     runs.remove(reservation)
@@ -959,8 +927,8 @@ class Summary(commands.Cog):
                     )
                 except llm.LLMUnavailable as e:
                     # Set before the reply, so a failed delivery can't undo it.
-                    counted = e.reason in CATCHUP_BILLED_REASONS
-                    await self._reply(ctx, _catchup_failure_message(e.reason))
+                    counted = e.reason in BILLED_REASONS
+                    await self._reply(ctx, _llm_failure_message(e.reason))
                     return
 
                 # The API cost was incurred — counts against quota even if delivery fails.

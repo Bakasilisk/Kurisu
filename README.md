@@ -416,8 +416,10 @@ quota is used.
 
 Non-exempt members (everyone but Manage Server/bot owner, who have no limit) are capped at 1
 summary per 12 hours and a server-wide 10 per 24 hours, both rolling windows rather than a
-fixed reset time; a failed Anthropic call never counts against either. The embed's footer shows
-usage as `N/10 (24h)` for non-exempt runs. Only one summary can run per channel at a time, plus a
+fixed reset time. As with [Catchup](#catchup), a run that fails before reaching the model is not
+counted, while one that reached it but produced nothing usable (a refusal, an empty answer, a
+timeout) is. The embed's footer shows usage as `N/10 (24h)` for non-exempt runs and names the
+model that answered. Only one summary can run per channel at a time, plus a
 60-second per-channel cooldown. Can be disabled per server with `.feature disable summary` (which
 also disables [Catchup](#catchup)). Note:
 invoking it sends the channel's recent content to the Anthropic API, and each call costs a few
