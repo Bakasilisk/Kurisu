@@ -21,6 +21,7 @@ local SQLite database (`stats.db`) for server statistics. Command prefix is `.`.
   [Summary](#summary) ·
   [Catchup](#catchup) ·
   [Explain](#explain) ·
+  [Chat](#chat) ·
   [Reminders](#reminders) ·
   [Tickets](#tickets) ·
   [Export](#export) ·
@@ -41,7 +42,9 @@ invocations reply publicly — except captions, aidetect, trace, and anilist, wh
 reply publicly regardless of invocation method. Summary's two commands are also the ones where `/`
 and `.` differ in *who* may run them, not just visibility: `/summary` and `/catchup` are open to
 everyone, while `.summary` and `.catchup` require Manage Server (or the bot owner) — see
-[Summary](#summary) and [Catchup](#catchup).
+[Summary](#summary) and [Catchup](#catchup). Chat's `ask` is public either way, since its answers
+are meant to be replied to; on `/ask`, a refusal made before she starts answering (limit reached, disabled, …) is
+private, while a failure after that point is posted publicly.
 The economy sinks (`slots`) are prefix-only and public, matching the rest of the economy
 cog. The other cogs are prefix-only.
 
@@ -466,6 +469,36 @@ without it. Members are limited to 5 explanations per hour, and each server to 3
 Can be disabled per server with `.feature disable explain`. Note: using it sends that image and
 the message's text to the Anthropic API.
 
+### Chat
+
+| Command | Does |
+|---|---|
+| `ask <question>` | Ask Kurisu something, e.g. `/ask question: why is the sky blue?` or `.ask why is the sky blue?`. `/ask` has an optional `image`; with `.ask`, attach it to the message. |
+
+Kurisu answers in a few sentences, in her own voice and in the language you asked in. The answer
+is public, on `/` as well as `.`. **Reply to her answer to keep talking** — anyone can, not just
+the person who asked. A conversation holds up to 4 questions and their answers; after that she
+asks for a fresh `/ask`. Replying to an older answer branches off from that point. Her answers
+ping nobody. She can't look things up or remember earlier conversations.
+
+One image per question is passed along (the first usable, non-spoilered attachment); it is only
+looked at for that question. Not available in age-restricted channels, nor where the bot can't
+tell whether a channel is one (for example a thread whose parent channel it hasn't cached).
+
+Conversations are kept in memory only and are never written to disk: a bot restart or
+`.cog reload chat` ends every open conversation, an answer older than 24 hours can no longer be
+continued, and a reply to such an answer is simply ignored.
+
+Powered by `claude-opus-5-5`; requires `ANTHROPIC_API_KEY`. Each question, including each reply,
+counts: members get 20 per 24 hours and each server 200 per 24 hours (rolling windows; Manage
+Server and the bot owner are exempt). A question the model refused, answered with nothing, or
+timed out on still counts; one that failed before reaching it does not. When a reply can't be
+answered (limit reached, conversation full, the service is down), she says so at most once every 10 minutes per member
+and otherwise stays quiet. Her voice is the tracked file `assets/chat/persona.md`; edit it and
+restart (or `.cog reload chat`) to change how she sounds. Can be disabled per server with
+`.feature disable chat`. Note: using it sends the question, the attached image, the asker's
+display name and the conversation so far to the Anthropic API.
+
 ### Reminders
 
 | Command | Does |
@@ -671,7 +704,7 @@ manual setup needed:
 | `palantir.json`, `palantir_messages.json` | Palantir config, message cache |
 | `management.json` | Unloaded extensions, per-guild feature toggles |
 | `summary.json` | Summary rate-limit state |
-| `llm_usage.json` | Rate-limit state of the other Claude-backed features (explain, reminders, wrapped, catchup) |
+| `llm_usage.json` | Rate-limit state of the other Claude-backed features (explain, reminders, wrapped, catchup, chat) |
 | `reminders.json` | Pending reminders |
 | `tickets.json` | Ticket channel per server, open/closed tickets with transcripts |
 | `stats.db` | Server statistics (SQLite — the one non-JSON data file) |

@@ -20,6 +20,7 @@ import os
 import time
 
 import anthropic
+import discord
 import pydantic
 from anthropic import AsyncAnthropic
 from PIL import Image, ImageOps
@@ -76,20 +77,29 @@ async def ask(
     *,
     model: str,
     system,
-    content,
+    content=None,
+    messages=None,
     max_tokens: int = 4000,
     effort: str = "medium",
     schema=None,
     timeout: float | None = None,
     log_name: str = "LLM",
 ):
-    """One user turn to Claude. Returns the joined text (schema=None) or the
+    """One request to Claude. Returns the joined text (schema=None) or the
     parsed pydantic instance (schema=<BaseModel subclass>). Raises LLMUnavailable
     on any failure, after logging it with `log_name` as prefix.
 
     `system`: str or a list of system content blocks (may carry cache_control).
-    `content`: str or a list of user content blocks (text / image).
+    `content`: str or a list of user content blocks (text / image) — the usual
+    single user turn.
+    `messages`: instead of `content`, a ready list of {"role", "content"} turns
+    ending with a user turn (a conversation). Exactly one of the two is given.
     `timeout`: overall wall-clock cap; None relies on the client's own timeout."""
+    if (content is None) == (messages is None):
+        raise TypeError("ask() takes exactly one of content / messages")
+    if messages is None:
+        messages = [{"role": "user", "content": content}]
+
     try:
         client = get_client()
     except LLMUnavailable:
@@ -101,7 +111,7 @@ async def ask(
         max_tokens=max_tokens,
         output_config={"effort": effort},
         system=system,
-        messages=[{"role": "user", "content": content}],
+        messages=messages,
     )
     if schema is None:
         call = client.messages.create(**kwargs)
@@ -178,6 +188,25 @@ async def ask(
         log_name, model, usage.input_tokens, usage.output_tokens,
     )
     return result
+
+
+# --- Channels --------------------------------------------------------------------
+
+def channel_is_nsfw(channel) -> bool:
+    """Age-restricted check that fails closed. A thread has no NSFW flag of its
+    own (it inherits the parent's), and discord.py's Thread.is_nsfw() returns
+    False when the parent isn't cached — treat an unresolvable parent, or a
+    channel type with no is_nsfw at all (e.g. the PartialMessageable a slash
+    command gets for an uncached channel), as age-restricted. Callers decide
+    what that costs: summary/catchup skip images, chat refuses outright."""
+    if isinstance(channel, discord.Thread) or getattr(channel, "parent_id", None) is not None:
+        channel = getattr(channel, "parent", None)
+        if channel is None:
+            return True
+    is_nsfw = getattr(channel, "is_nsfw", None)
+    if not callable(is_nsfw):
+        return True
+    return bool(is_nsfw())
 
 
 # --- Images ----------------------------------------------------------------------

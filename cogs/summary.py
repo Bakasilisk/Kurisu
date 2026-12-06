@@ -328,22 +328,6 @@ def _attachment_marker(attachment: discord.Attachment, number: int | None = None
     return f"[Bild: {attachment.filename}]" if is_image else f"[Anhang: {attachment.filename}]"
 
 
-def _channel_is_nsfw(channel) -> bool:
-    """Age-restricted check that fails closed. A thread has no NSFW flag of its
-    own (it inherits the parent's), and discord.py's Thread.is_nsfw() returns
-    False when the parent isn't cached — treat an unresolvable parent, or a
-    channel type with no is_nsfw at all, as age-restricted, so images are
-    skipped (the text summary still runs)."""
-    if isinstance(channel, discord.Thread) or getattr(channel, "parent_id", None) is not None:
-        channel = getattr(channel, "parent", None)
-        if channel is None:
-            return True
-    is_nsfw = getattr(channel, "is_nsfw", None)
-    if not callable(is_nsfw):
-        return True
-    return bool(is_nsfw())
-
-
 def _select_image_attachments(messages, nsfw: bool) -> list:
     """`messages` chronological (oldest first). Returns up to MAX_IMAGES eligible
     attachments, newest first. Eligible: not in an age-restricted channel, not
@@ -756,7 +740,7 @@ class Summary(commands.Cog):
                 # Images are prepared only now — after the activity and rate-limit
                 # checks passed (a refused request never downloads anything) and
                 # inside the try, so the finally below still refunds on failure.
-                body, images = await self._render_with_images(entries, kept, _channel_is_nsfw(ctx.channel))
+                body, images = await self._render_with_images(entries, kept, llm.channel_is_nsfw(ctx.channel))
                 content = build_request_content(body, images)
 
                 # Most-specific-first: AuthenticationError and RateLimitError are
@@ -960,7 +944,7 @@ class Summary(commands.Cog):
                 lines = [line for _, line in entries]
                 _, kept = self._cap_transcript(lines)
                 body, images = await self._render_with_images(
-                    entries, kept, _channel_is_nsfw(ctx.channel), markers, single_line=True
+                    entries, kept, llm.channel_is_nsfw(ctx.channel), markers, single_line=True
                 )
 
                 try:
