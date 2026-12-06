@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 
 # Deferred-config convention: module constants, no live config command (tune
 # later if real usage justifies it).
-MODEL = "claude-opus-5-5"
+MODEL = llm.MODEL_SMART
 LOOKBACK = timedelta(hours=2)
 MESSAGE_LIMIT = 100
 # Mods/owner may pick their own window via the optional `hours` arg; out-of-range
