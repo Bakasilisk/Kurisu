@@ -481,10 +481,12 @@ the message's text to the Anthropic API.
 | `ask <question>` | Ask Kurisu something, e.g. `/ask question: why is the sky blue?` or `.ask why is the sky blue?`. `/ask` has an optional `image`; with `.ask`, attach it to the message. |
 
 Kurisu answers in a few sentences, in her own voice and in the language you asked in. The answer
-is public, on `/` as well as `.`. **Reply to her answer to keep talking** — anyone can, not just
-the person who asked. A conversation holds up to 8 questions and their answers; after that she
-asks for a fresh `/ask`. Replying to an older answer branches off from that point. Her answers
-ping nobody. She doesn't remember earlier conversations.
+is public, on `/` as well as `.`; since a `/ask` question is only visible to the asker, she opens
+such an answer by working the question into her first sentence, in her own words, so everyone
+can follow, and says briefly what an attached image shows. **Reply to her answer to keep
+talking** — anyone can, not just the person who asked. A conversation holds up to 8 questions and
+their answers; after that she asks for a fresh `/ask`. Replying to an older answer branches off
+from that point. Her answers ping nobody. She doesn't remember earlier conversations.
 
 **Web search.** When a question needs current facts (weather, news, prices, …), she may search
 the web for it — normally once per question, and she decides herself whether it is needed. The
