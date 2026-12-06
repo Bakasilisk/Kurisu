@@ -47,7 +47,7 @@ Which cogs' data is surfaced through this API, and which are deliberately left o
 | export | yes (spicy) | `POST`/`GET /export` (job start/status) + `GET /export/download` (CSV) — on-demand message export (4 weeks by default, 1–12 selectable via the `weeks` body field), the one endpoint family that returns message content; sourced live from Discord via `channel.history`, never from palantir's cache |
 | reminders | yes (self) | `/users/{uid}/reminders` — a user's own pending reminders only |
 | anilist, triggers, captions, aidetect, trace | no | stateless — nothing persisted |
-| summary, explain | no | only rate-limit state is persisted (`summary.json`, `llm_usage.json`), visible through `/health` as file size/mtime only; both appear in `/features` |
+| summary, explain, chat | no | only rate-limit state is persisted (`summary.json`, `llm_usage.json`), visible through `/health` as file size/mtime only; all three appear in `/features` (chat's conversations are in memory only) |
 | management | config only (spicy) | `/features` — per-guild `.feature` toggle state, one entry per toggleable cog; global disable state also surfaced |
 | help, webapi | no | infra cogs — nothing persisted worth surfacing |
 | bot / runtime | yes (owner) | `/health` — uptime, gateway latency, per-cog load state, data-file sizes; never file contents |
