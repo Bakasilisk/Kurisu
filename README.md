@@ -70,6 +70,9 @@ Auto-replies on every message:
 - "horny" (case-insensitive, whole word): "`@user` ist Horny!"
 - "kurisu stimmt mir zu" (case-insensitive): "Wie kommst du darauf, dass ich dir zustimme?!"
 
+The "kurisutina" and "kurisu stimmt mir zu" replies stay out of a message that [Chat](#chat)
+answers itself (`.ask …`, or a reply to one of her answers) — she reacts there in her own words.
+
 | Command | Does |
 |---|---|
 | `nuko` | Posts a chain of nuko emotes with a random-length middle section |
@@ -483,9 +486,10 @@ ping nobody. She doesn't remember earlier conversations.
 
 **Web search.** When a question needs current facts (weather, news, prices, …), she may search
 the web for it — normally once per question, and she decides herself whether it is needed. The
-sources (up to two links) appear in small print under the answer. Each server gets 40 searches
-per 24 hours (rolling; everyone's searches count, Manage Server and the bot owner included), and
-every search that runs counts, including the rare second one in a single question. A search slot
+sources (up to two links, shown as site names) appear in small print under the answer. Each
+server gets 40 searches per 24 hours (rolling; everyone's searches count, Manage Server and the
+bot owner included), and every search that runs counts, including the rare second one in a
+single question. A search slot
 also stays used when the answer then fails: after a search has run, or when the model refused,
 answered with nothing, or timed out. Once the 40 are used up she answers without searching and
 says so when she would have needed to.
