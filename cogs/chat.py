@@ -52,7 +52,7 @@ CHAT_WINDOW_SECONDS = 24 * 60 * 60
 CHAT_BILLED_REASONS = frozenset({"refusal", "empty", "timeout"})
 
 # A conversation is user/assistant turns; at this many she asks for a new /ask.
-CHAT_MAX_TURNS = 8
+CHAT_MAX_TURNS = 16
 CHAT_QUESTION_CHAR_LIMIT = 1500
 CHAT_NAME_CHAR_LIMIT = 40
 CHAT_THREAD_TTL_SECONDS = 24 * 60 * 60
@@ -518,7 +518,7 @@ class Chat(commands.Cog):
         image="An image to show her along with the question.",
     )
     async def ask(self, ctx, image: Optional[discord.Attachment] = None, *, question: str):
-        """Ask Kurisu a question. Her answer is public; reply to it to continue (up to 4 questions per conversation)."""
+        """Ask Kurisu a question. Her answer is public; reply to it to continue (up to 8 questions per conversation)."""
         if ctx.interaction is not None and not cog_enabled(self.bot, ctx.guild.id, "chat"):
             await self._reply(ctx, DISABLED_MESSAGE, ephemeral=True)
             return

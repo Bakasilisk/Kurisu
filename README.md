@@ -477,7 +477,7 @@ the message's text to the Anthropic API.
 
 Kurisu answers in a few sentences, in her own voice and in the language you asked in. The answer
 is public, on `/` as well as `.`. **Reply to her answer to keep talking** — anyone can, not just
-the person who asked. A conversation holds up to 4 questions and their answers; after that she
+the person who asked. A conversation holds up to 8 questions and their answers; after that she
 asks for a fresh `/ask`. Replying to an older answer branches off from that point. Her answers
 ping nobody. She doesn't remember earlier conversations.
 
