@@ -295,9 +295,11 @@ async def _ask(*, model, system, content, messages, max_tokens, effort, schema, 
     )
     if tools:
         last_usage.update(web_search_requests=searched[0], web_sources=_web_sources(response))
+    # input_tokens excludes what was read from or written to the prompt cache.
     logger.info(
-        "%s: model=%s input_tokens=%d output_tokens=%d",
+        "%s: model=%s input_tokens=%d output_tokens=%d cache_read=%d cache_write=%d",
         log_name, served_by, usage.input_tokens, usage.output_tokens,
+        last_usage["cache_read_input_tokens"], last_usage["cache_creation_input_tokens"],
     )
     return result
 

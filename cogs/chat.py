@@ -201,7 +201,9 @@ def trim_stored_images(threads: dict, cap: int = CHAT_IMAGE_STORE_CAP) -> None:
 def build_messages(turns, user_text: str, image_block: dict | None = None) -> list[dict]:
     """API messages: the stored turns, then the new user turn. The newest
     CHAT_MEMORY_IMAGES images (the new one included) go along on the turns
-    they arrived in."""
+    they arrived in. The new turn's last block carries a cache marker, so a
+    follow-up within the cache lifetime reads everything up to here instead
+    of paying for it again; stored turns never carry one."""
     turns = keep_recent_images(turns, CHAT_MEMORY_IMAGES - (1 if image_block else 0))
     new = ("user", user_text, image_block) if image_block else ("user", user_text)
     messages = []
@@ -211,6 +213,10 @@ def build_messages(turns, user_text: str, image_block: dict | None = None) -> li
         else:
             content = turn[1]
         messages.append({"role": turn[0], "content": content})
+    last = messages[-1]
+    if isinstance(last["content"], str):
+        last["content"] = [{"type": "text", "text": last["content"]}]
+    last["content"][-1] = {**last["content"][-1], "cache_control": {"type": "ephemeral"}}
     return messages
 
 
@@ -316,8 +322,8 @@ def load_persona(path: str = PERSONA_PATH) -> str | None:
 
 def system_blocks(persona: str) -> list[dict]:
     """Fixed rules, then the persona. Byte-stable per persona file; nothing
-    per-request goes in here. The cache marker follows the repo's pattern but
-    does nothing while the prompt is under the model's caching minimum."""
+    per-request goes in here, so the cache marker on the last block lets
+    every question read the rules and persona from the prompt cache."""
     return [
         {"type": "text", "text": CHAT_RULES},
         {
