@@ -481,15 +481,18 @@ the person who asked. A conversation holds up to 4 questions and their answers; 
 asks for a fresh `/ask`. Replying to an older answer branches off from that point. Her answers
 ping nobody. She doesn't remember earlier conversations.
 
-**Web search.** When a question needs current facts (weather, news, prices, …), she may run one
-web search for it — at most one per question, and she decides herself whether it is needed. The
+**Web search.** When a question needs current facts (weather, news, prices, …), she may search
+the web for it — normally once per question, and she decides herself whether it is needed. The
 sources (up to two links) appear in small print under the answer. Each server gets 40 searches
-per 24 hours (rolling; everyone's searches count, Manage Server and the bot owner included);
-once they are used up she answers without searching and says so when she would have needed to.
+per 24 hours (rolling; everyone's searches count, Manage Server and the bot owner included), and
+every search that runs counts, including the rare second one in a single question. A search slot
+also stays used when the answer then fails: after a search has run, or when the model refused,
+answered with nothing, or timed out. Once the 40 are used up she answers without searching and
+says so when she would have needed to.
 
 One image per question is passed along (the first usable, non-spoilered attachment); it is only
-looked at for that question. Not available in age-restricted channels, nor where the bot can't
-tell whether a channel is one (for example a thread whose parent channel it hasn't cached).
+looked at for that question. Not available in age-restricted channels, nor where Kurisu can't
+tell whether a channel is one (for example a thread whose parent channel she hasn't cached).
 
 Conversations are kept in memory only and are never written to disk: a bot restart or
 `.cog reload chat` ends every open conversation, an answer older than 24 hours can no longer be
@@ -499,11 +502,11 @@ Powered by `claude-opus-5-5`; requires `ANTHROPIC_API_KEY`. Each question, inclu
 counts: members get 20 per 24 hours and each server 200 per 24 hours (rolling windows; Manage
 Server and the bot owner are exempt). A question the model refused, answered with nothing, or
 timed out on still counts; one that failed before reaching it does not. When a reply can't be
-answered (limit reached, conversation full, the service is down), she says so at most once every 10 minutes per member
-and otherwise stays quiet. Her voice is the tracked file `assets/chat/persona.md`; edit it and
-restart (or `.cog reload chat`) to change how she sounds. Can be disabled per server with
-`.feature disable chat`. Note: a search sends her query to Anthropic's web search, and using
-chat at all sends the question, the attached image, the asker's
+answered (limit reached, conversation full, the service is down), she says so at most once every
+10 minutes per member and otherwise stays quiet. Her voice is the tracked file
+`assets/chat/persona.md`; edit it and restart (or `.cog reload chat`) to change how she sounds.
+Can be disabled per server with `.feature disable chat`. Note: a search sends her query to
+Anthropic's web search, and using chat at all sends the question, the attached image, the asker's
 display name and the conversation so far to the Anthropic API.
 
 ### Reminders
