@@ -488,6 +488,11 @@ talking** — anyone can, not just the person who asked. A conversation holds up
 their answers; after that she asks for a fresh `/ask`. Replying to an older answer branches off
 from that point. Her answers ping nobody. She doesn't remember earlier conversations.
 
+**Channel context.** When a conversation starts (`/ask` or `.ask`, not a reply), she reads the
+last 30 messages of the channel from the past two hours, text only, so a question like "what do
+you think of that?" makes sense to her. Other bots' messages are left out. Without the Read
+Message History permission she answers without it.
+
 **Web search.** When a question needs current facts (weather, news, prices, …), she may search
 the web for it — normally once per question, and she decides herself whether it is needed. The
 sources (up to two links, shown as site names) appear in small print under the answer. Each
@@ -516,7 +521,8 @@ answered (limit reached, conversation full, the service is down), she says so at
 `assets/chat/persona.md`; edit it and restart (or `.cog reload chat`) to change how she sounds.
 Can be disabled per server with `.feature disable chat`. Note: a search sends her query to
 Anthropic's web search, and using chat at all sends the question, the attached image, the asker's
-display name and the conversation so far to the Anthropic API.
+display name, the conversation so far and the recent channel messages described above (with
+their authors' display names) to the Anthropic API.
 
 ### Reminders
 
