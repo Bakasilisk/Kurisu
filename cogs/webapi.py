@@ -81,7 +81,7 @@ def _toggleable_cog_names() -> list[str]:
 _HEALTH_JSON_FILES = (
     "warnings.json", "channel_locks.json", "mod_log.json",
     "xp.json", "messages.json", "leveling_exclude.json",
-    "economy.json", "summary.json", "cerberus.json", "verification.json",
+    "economy.json", "cerberus.json", "verification.json",
     "management.json", "palantir.json", "palantir_messages.json",
     "reminders.json", "tickets.json", "llm_usage.json",
 )

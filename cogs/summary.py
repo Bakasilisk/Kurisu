@@ -1,6 +1,5 @@
 import logging
 import re
-import time
 from datetime import datetime, timedelta, timezone
 
 import discord
@@ -9,7 +8,7 @@ from discord.ext import commands
 
 from . import llm
 from .management import cog_enabled, common_error_reply, format_cooldown, reply_ephemeral_aware
-from .storage import data_path, load_json, save_json_atomic
+from .storage import data_path, load_json
 
 logger = logging.getLogger(__name__)
 
@@ -33,12 +32,14 @@ EMBED_DESC_LIMIT = 4096
 TRANSCRIPT_CHAR_LIMIT = 60000
 
 # Persistent rate limit for non-exempt users (Manage Server / bot owner are
-# exempt from both — see is_exempt). Both windows are rolling, tracked in
-# SUMMARY_FILE.
+# exempt from both — see is_exempt). Both windows are rolling, tracked by
+# llm.RollingQuota("summary"), scoped per guild.
 USER_COOLDOWN_SECONDS = 12 * 60 * 60
 GUILD_DAILY_LIMIT = 10
 GUILD_WINDOW_SECONDS = 24 * 60 * 60
-SUMMARY_FILE = data_path("summary.json")
+# Where this state lived before it moved into the shared quota file. Read once
+# on load so nobody's running cooldown resets with the move; never written.
+LEGACY_SUMMARY_FILE = data_path("summary.json")
 
 _IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
 
@@ -107,7 +108,7 @@ no "Here is a summary of...". Keep the entire response under 3500 characters."""
 # /catchup: the channel since the caller's own last message, with what was
 # addressed to them first. Shares this cog's toggle and transcript/image
 # pipeline, but goes through cogs/llm.py (ask + RollingQuota "catchup", scoped
-# per guild) rather than the summary command's own client and summary.json.
+# per guild) with its own quota feature and limits.
 CATCHUP_LOOKBACK = timedelta(hours=24)
 CATCHUP_MESSAGE_LIMIT = 500
 # Below this many messages a run is declined — unless one of them addresses the
@@ -403,12 +404,12 @@ class Summary(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self._in_progress: set[int] = set()  # channel IDs with a summary in flight
-        self.data = load_json(SUMMARY_FILE)
+        self.quota = llm.RollingQuota("summary")
+        legacy = load_json(LEGACY_SUMMARY_FILE)
+        if isinstance(legacy, dict) and self.quota.adopt(legacy):
+            logger.info("Summary: took over the rate-limit state from summary.json")
         self.catchup_quota = llm.RollingQuota("catchup")
         self._catchup_in_progress: set[tuple[int, int]] = set()  # (guild id, user id) with a catch-up in flight
-
-    def _save(self):
-        save_json_atomic(SUMMARY_FILE, self.data)
 
     async def cog_check(self, ctx):
         return ctx.guild is None or cog_enabled(self.bot, ctx.guild.id, "summary")
@@ -438,37 +439,19 @@ class Summary(commands.Cog):
     def _configured(self) -> bool:
         return llm.configured()
 
-    # --- Rate limiting (persisted) -----------------------------------------------
-    # Shape: {"<guild_id>": [["<user_id>", epoch_seconds_float], ...]} — one list
-    # per guild, pruned to the 24h guild window (which covers the 12h user window
-    # too). Wall-clock time.time() is used throughout since this is persisted
-    # across restarts — time.monotonic() would not survive a process restart.
-
-    def _guild_runs(self, guild_id) -> list:
-        return self.data.setdefault(str(guild_id), [])
-
-    def _prune(self, runs: list, now: float) -> None:
-        """Drop every entry older than the (longer) guild window, in place."""
-        runs[:] = [entry for entry in runs if entry[1] >= now - GUILD_WINDOW_SECONDS]
-
-    def _user_retry_after(self, runs, user_id, now: float) -> float:
-        """Seconds until `user_id` may run again, or 0 if allowed now."""
-        latest = None
-        for uid, ts in runs:
-            if uid == str(user_id) and (latest is None or ts > latest):
-                latest = ts
-        if latest is None:
-            return 0
-        return max(0, USER_COOLDOWN_SECONDS - (now - latest))
-
-    def _guild_retry_after(self, runs, now: float) -> float:
-        """Seconds until the guild has room for another run, or 0 if allowed now."""
-        if len(runs) < GUILD_DAILY_LIMIT:
-            return 0
-        # min(), not runs[0]: robust to a clock step / out-of-order entries
-        # rather than assuming the list stays sorted by insertion order.
-        oldest = min(ts for _, ts in runs)
-        return max(0, oldest + GUILD_WINDOW_SECONDS - now)
+    def _limit_message(self, guild_id: int, user_id: int) -> str | None:
+        """The reply if the member or the server is out of runs, else None."""
+        user_retry = self.quota.retry_after(
+            guild_id, window_seconds=USER_COOLDOWN_SECONDS, limit=1, user_id=user_id
+        )
+        if user_retry > 0:
+            return USER_LIMIT_MESSAGE.format(remaining=format_cooldown(user_retry))
+        guild_retry = self.quota.retry_after(
+            guild_id, window_seconds=GUILD_WINDOW_SECONDS, limit=GUILD_DAILY_LIMIT
+        )
+        if guild_retry > 0:
+            return GUILD_LIMIT_MESSAGE.format(limit=GUILD_DAILY_LIMIT, remaining=format_cooldown(guild_retry))
+        return None
 
     # --- Transcript building ---------------------------------------------------
 
@@ -650,7 +633,6 @@ class Summary(commands.Cog):
             return
 
         self._in_progress.add(ctx.channel.id)
-        runs = None
         reservation = None
         counted = False
         try:
@@ -691,34 +673,18 @@ class Summary(commands.Cog):
 
                 # Rate limit check — after the activity check (so a doomed request
                 # never costs quota) and before the API call. is_exempt's
-                # bot.is_owner() call is the only await in this whole block; prune
-                # through reserve+save is synchronous, so under asyncio it can't
+                # bot.is_owner() call is the only await in this whole block; the
+                # check through record() is synchronous, so under asyncio it can't
                 # race another invocation (the in-progress guard above only covers
                 # this channel, not the whole guild).
                 exempt = await is_exempt(ctx)
                 if not exempt:
-                    now = time.time()
-                    runs = self._guild_runs(ctx.guild.id)
-                    self._prune(runs, now)
-
-                    user_retry = self._user_retry_after(runs, ctx.author.id, now)
-                    if user_retry > 0:
+                    refusal = self._limit_message(ctx.guild.id, ctx.author.id)
+                    if refusal is not None:
                         ctx.command.reset_cooldown(ctx)
-                        await self._reply(ctx, USER_LIMIT_MESSAGE.format(remaining=format_cooldown(user_retry)))
+                        await self._reply(ctx, refusal)
                         return
-
-                    guild_retry = self._guild_retry_after(runs, now)
-                    if guild_retry > 0:
-                        ctx.command.reset_cooldown(ctx)
-                        await self._reply(
-                            ctx,
-                            GUILD_LIMIT_MESSAGE.format(limit=GUILD_DAILY_LIMIT, remaining=format_cooldown(guild_retry)),
-                        )
-                        return
-
-                    reservation = [str(ctx.author.id), now]
-                    runs.append(reservation)
-                    self._save()
+                    reservation = self.quota.record(ctx.guild.id, ctx.author.id)
 
                 _, kept = self._cap_transcript(lines)
                 # Images are prepared only now — after the activity and rate-limit
@@ -754,7 +720,8 @@ class Summary(commands.Cog):
                 # from here on, even if delivery below fails.
                 counted = True
 
-                quota = f"{len(runs)}/{GUILD_DAILY_LIMIT} (24h)" if not exempt else None
+                used = self.quota.count(ctx.guild.id, window_seconds=GUILD_WINDOW_SECONDS)
+                quota = f"{used}/{GUILD_DAILY_LIMIT} (24h)" if not exempt else None
                 embed = self._build_embed(
                     text, kept, len(lines) - kept, hours, limit, quota=quota, images=len(images),
                     model=served_by,
@@ -774,9 +741,7 @@ class Summary(commands.Cog):
             # fails still counts, since the API cost was incurred. Known
             # trade-off: a bot crash mid-call leaves the reservation in place.
             if reservation is not None and not counted:
-                if reservation in runs:
-                    runs.remove(reservation)
-                    self._save()
+                self.quota.refund(ctx.guild.id, reservation)
 
     def _catchup_limit_message(self, guild_id: int, user_id: int) -> str | None:
         """The reply if the member or the server is out of runs, else None.

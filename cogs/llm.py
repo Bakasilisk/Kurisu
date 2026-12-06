@@ -518,6 +518,33 @@ class RollingQuota:
         _save_usage()
         return entry
 
+    def adopt(self, scopes: dict, now: float | None = None) -> bool:
+        """One-time import of state another file used to hold, in this feature's
+        shape ({"<scope>": [["<user_id>", epoch], ...]}). Does nothing once the
+        feature has any state of its own; takes only well-formed entries from
+        the last 24h. True if something was imported."""
+        if now is None:
+            now = time.time()
+        if _usage.get(self.feature):
+            return False
+        adopted = {}
+        for scope, entries in scopes.items():
+            if not isinstance(entries, list):
+                continue
+            kept = [
+                [str(e[0]), e[1]] for e in entries
+                if isinstance(e, (list, tuple)) and len(e) == 2
+                and isinstance(e[1], (int, float)) and not isinstance(e[1], bool)
+                and now - _PRUNE_AFTER_SECONDS <= e[1] <= now
+            ]
+            if kept:
+                adopted[str(scope)] = kept
+        if not adopted:
+            return False
+        _usage[self.feature] = adopted
+        _save_usage()
+        return True
+
     def refund(self, scope, entry) -> None:
         """Remove `entry` (from record()) if it's still present — e.g. the API call
         failed, so the run shouldn't cost quota."""

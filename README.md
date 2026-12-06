@@ -722,8 +722,7 @@ manual setup needed:
 | `cerberus.json` | Cerberus config, including active lockdown state |
 | `palantir.json`, `palantir_messages.json` | Palantir config, message cache |
 | `management.json` | Unloaded extensions, per-guild feature toggles |
-| `summary.json` | Summary rate-limit state |
-| `llm_usage.json` | Rate-limit state of the other Claude-backed features (explain, reminders, wrapped, catchup, chat) |
+| `llm_usage.json` | Rate-limit state of the Claude-backed features (summary, explain, reminders, wrapped, catchup, chat) |
 | `reminders.json` | Pending reminders |
 | `tickets.json` | Ticket channel per server, open/closed tickets with transcripts |
 | `stats.db` | Server statistics (SQLite — the one non-JSON data file) |
