@@ -19,6 +19,7 @@ local SQLite database (`stats.db`) for server statistics. Command prefix is `.`.
   [Trace Anime](#trace-anime) ·
   [AniList](#anilist) ·
   [Summary](#summary) ·
+  [Catchup](#catchup) ·
   [Explain](#explain) ·
   [Reminders](#reminders) ·
   [Tickets](#tickets) ·
@@ -37,9 +38,10 @@ Moderation, palantir, management, help, captions, aidetect, trace, anilist, summ
 tickets, export, and stats commands are also available as `/` slash commands with autocomplete
 descriptions; slash invocations reply ephemerally (visible only to the invoker) while `.`
 invocations reply publicly — except captions, aidetect, trace, and anilist, whose results always
-reply publicly regardless of invocation method. Summary is also the one command where `/` and `.`
-differ in *who* may run it, not just visibility: `/summary` is open to everyone, while `.summary`
-requires Manage Server (or the bot owner) — see [Summary](#summary).
+reply publicly regardless of invocation method. Summary's two commands are also the ones where `/`
+and `.` differ in *who* may run them, not just visibility: `/summary` and `/catchup` are open to
+everyone, while `.summary` and `.catchup` require Manage Server (or the bot owner) — see
+[Summary](#summary) and [Catchup](#catchup).
 The economy sinks (`slots`) are prefix-only and public, matching the rest of the economy
 cog. The other cogs are prefix-only.
 
@@ -410,7 +412,8 @@ Non-exempt members (everyone but Manage Server/bot owner, who have no limit) are
 summary per 12 hours and a server-wide 10 per 24 hours, both rolling windows rather than a
 fixed reset time; a failed Anthropic call never counts against either. The embed's footer shows
 usage as `N/10 (24h)` for non-exempt runs. Only one summary can run per channel at a time, plus a
-60-second per-channel cooldown. Can be disabled per server with `.feature disable summary`. Note:
+60-second per-channel cooldown. Can be disabled per server with `.feature disable summary` (which
+also disables [Catchup](#catchup)). Note:
 invoking it sends the channel's recent content to the Anthropic API, and each call costs a few
 cents.
 
@@ -420,6 +423,34 @@ included. Never sent are spoilered attachments, anything in an age-restricted ch
 thread whose parent can't be resolved), and images that are too large (over 8 MB, or over
 40 megapixels for JPEG / 8 megapixels for other formats) — those appear to the model only as a
 filename, as all images did before. Images are downscaled before sending.
+
+### Catchup
+
+`/catchup` tells you what happened in the current channel since your own last message there,
+looking back at most 24 hours and 500 messages; if you haven't written in that window, it covers
+the whole window. The reply is private (only you see it) and has two parts: first what was
+addressed to you — messages that mention you or reply to one of yours, even with the ping turned
+off — then a summary of the rest by topic. `@everyone`, `@here` and role mentions don't count as
+addressed to you, and bot messages are left out, as in `/summary`. `.catchup` is Manage Server /
+bot owner only and replies publicly in the channel.
+
+If next to nothing happened (fewer than 5 messages and none addressed to you), it says so —
+with how long ago your last message was, if you wrote in the window — without calling the API or
+using quota. A single message
+that pings you is enough for a run.
+
+Members get 5 catch-ups per rolling 24 hours per server, and a server gets 50 in total per
+rolling 24 hours; Manage Server and the bot owner have no limit and their runs count toward
+neither. The embed's footer shows your usage as `N/5 (24h)`. A run that fails before reaching
+the model (bad API key, Anthropic rate limit, connection or service error) is not counted; one
+that reached it but produced nothing usable (a refusal, an empty answer, a timeout) is, since
+that call may already have been billed. Only one catch-up per member runs at a time, and one
+member's run never blocks another's. Images are handled exactly as in [Summary](#summary) (newest up to 6;
+none from spoilers or age-restricted channels).
+
+Powered by `claude-opus-5-5`; requires `ANTHROPIC_API_KEY`. It is part of the summary feature, so
+`.feature disable summary` turns it off too. Note: like `/summary`, invoking it sends the
+channel's recent content to the Anthropic API, and each call costs a few cents.
 
 ### Explain
 
@@ -640,7 +671,7 @@ manual setup needed:
 | `palantir.json`, `palantir_messages.json` | Palantir config, message cache |
 | `management.json` | Unloaded extensions, per-guild feature toggles |
 | `summary.json` | Summary rate-limit state |
-| `llm_usage.json` | Rate-limit state of the other Claude-backed features (explain, reminders, wrapped) |
+| `llm_usage.json` | Rate-limit state of the other Claude-backed features (explain, reminders, wrapped, catchup) |
 | `reminders.json` | Pending reminders |
 | `tickets.json` | Ticket channel per server, open/closed tickets with transcripts |
 | `stats.db` | Server statistics (SQLite — the one non-JSON data file) |
@@ -670,8 +701,8 @@ archiving is turned on.
      command; leave them blank to skip it.
    - Optionally, set `TRACE_MOE_API_KEY` to raise the rate limit for [Trace Anime](#trace-anime)'s
      `.trace` command; it works anonymously without one.
-   - Optionally, set `ANTHROPIC_API_KEY` to enable [Summary](#summary)'s `.summary` / `/summary`;
-     leave it blank to skip it.
+   - Optionally, set `ANTHROPIC_API_KEY` to enable [Summary](#summary)'s `.summary` / `/summary`,
+     [Catchup](#catchup) and the other Claude-backed features; leave it blank to skip them.
    - Optionally, set `STATS_DB_PATH` to keep `stats.db` somewhere other than next to the code.
    - Optionally, set `WEBAPI_KEY` (plus `WEBAPI_HOST`/`WEBAPI_PORT` if not using the defaults) to
      enable the [Web API](#web-api) cog for a separate web frontend; leave `WEBAPI_KEY` blank to
