@@ -2355,6 +2355,7 @@ class Stats(commands.Cog):
                     schema=schema,
                     timeout=WRAPPED_LLM_TIMEOUT,
                     log_name="Stats/Wrapped",
+                    scope=guild_id,
                 )
             except llm.LLMUnavailable:
                 # Already logged by llm.ask.

@@ -45,6 +45,9 @@ tickets.json
 # LLM quota data (cogs/llm.py, shared by the Claude features)
 llm_usage.json
 
+# LLM usage statistics (daily token totals for the web dashboard)
+llm_stats.json
+
 # Chat memory (Kurisu's notes about servers and members)
 chat_memory.json
 

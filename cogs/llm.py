@@ -17,6 +17,7 @@ import io
 import json
 import logging
 import os
+import tempfile
 import time
 
 import anthropic
@@ -121,6 +122,7 @@ async def ask(
     tools=None,
     timeout: float | None = None,
     log_name: str = "LLM",
+    scope=None,
 ):
     """One request to Claude. Returns the joined text (schema=None) or the
     parsed pydantic instance (schema=<BaseModel subclass>). Raises LLMUnavailable
@@ -134,20 +136,25 @@ async def ask(
     `tools`: server-side tool definitions (e.g. web search), text requests only.
     A paused server-tool turn is resumed here, inside the same `timeout`;
     `last_usage` then also reports `web_search_requests` and `web_sources`.
-    `timeout`: overall wall-clock cap; None relies on the client's own timeout."""
+    `timeout`: overall wall-clock cap; None relies on the client's own timeout.
+    `scope`: the guild id the call is for, None for calls outside any guild;
+    with `log_name` as the feature it keys the usage statistics (see
+    "Usage statistics" below)."""
     searched = [0]
     try:
         return await _ask(
             model=model, system=system, content=content, messages=messages,
             max_tokens=max_tokens, effort=effort, schema=schema, tools=tools,
-            timeout=timeout, log_name=log_name, searched=searched,
+            timeout=timeout, log_name=log_name, searched=searched, scope=scope,
         )
     except LLMUnavailable as e:
         e.web_search_requests = searched[0]
+        if e.reason != "not_configured":
+            _count_call(scope, log_name, model, failed=True)
         raise
 
 
-async def _ask(*, model, system, content, messages, max_tokens, effort, schema, tools, timeout, log_name, searched):
+async def _ask(*, model, system, content, messages, max_tokens, effort, schema, tools, timeout, log_name, searched, scope):
     """ask()'s body. `searched[0]` carries the running web search count out,
     also when this raises."""
     if (content is None) == (messages is None):
@@ -174,6 +181,13 @@ async def _ask(*, model, system, content, messages, max_tokens, effort, schema, 
         kwargs["tools"] = tools
 
     async def send():
+        # Every response is a billed request of its own (a resumed turn makes
+        # several, a refusal still has usage), so each one is counted here.
+        response = await send_once()
+        _count_response(scope, log_name, model, response)
+        return response
+
+    async def send_once():
         """One API request, with server-side fallbacks where the model has
         them. If that request shape is rejected, fallbacks are switched off
         for the process and the request goes out once more without them."""
@@ -301,6 +315,7 @@ async def _ask(*, model, system, content, messages, max_tokens, effort, schema, 
         log_name, served_by, usage.input_tokens, usage.output_tokens,
         last_usage["cache_read_input_tokens"], last_usage["cache_creation_input_tokens"],
     )
+    _count_call(scope, log_name, served_by, failed=False)
     return result
 
 
@@ -554,3 +569,215 @@ class RollingQuota:
         if entries and entry in entries:
             entries.remove(entry)
             _save_usage()
+
+
+# --- Usage statistics ------------------------------------------------------------
+# Daily token totals per guild, feature and serving model, for the web
+# dashboard's cost page. Numbers only: no content and no user ids. Shape:
+#   {"<UTC day>": {"<scope>": {"<feature>": {"<model>": {<counter>: int}}}}}
+# with scope a guild id or "global" and feature the caller's log_name.
+# Costs are never stored; usage_report() prices the tokens when asked.
+
+STATS_FILE = data_path("llm_stats.json")
+STATS_KEEP_DAYS = 400
+STATS_COUNTERS = ("calls", "failed", "input", "output", "cache_read", "cache_write", "searches")
+
+# USD per million tokens: input, output, cache read, 5-minute cache write
+# (every cache_control in this repo is a plain 5-minute "ephemeral"). The
+# cache-read rate is not a fixed share of input: 5% on Opus 5.5, 2.5% on
+# Fable 5.2, 10% on Haiku 5.5. Haiku has a second, higher rate card for
+# prompts over 100K tokens; nothing here sends one. A model missing from this
+# table (e.g. whatever a server-side fallback answered with) is reported with
+# tokens and no cost.
+PRICES = {
+    MODEL_SMART: (4.00, 20.00, 0.20, 5.00),
+    MODEL_BEST: (8.00, 40.00, 0.20, 10.00),
+    MODEL_FAST: (0.10, 0.50, 0.01, 0.125),
+}
+SEARCH_PRICE = 0.01  # USD per web search
+
+
+def _load_stats() -> dict:
+    data = load_json(STATS_FILE)
+    return data if isinstance(data, dict) else {}
+
+
+_stats: dict = _load_stats()
+
+
+def _utc_day(now: float | None = None) -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime(time.time() if now is None else now))
+
+
+def _stats_bucket(scope, feature: str, model: str, now: float | None = None) -> dict:
+    """Today's counters for (scope, feature, model), created or repaired on
+    the way: a level that isn't a dict is replaced, and a missing or
+    non-integer counter starts at 0 (a file edited by hand, or written before
+    a counter existed, must not stop the counting)."""
+    scope_key = "global" if scope is None else str(scope)
+    level = _stats
+    for key in (_utc_day(now), scope_key, feature, str(model)):
+        if not isinstance(level.get(key), dict):
+            level[key] = {}
+        level = level[key]
+    for counter in STATS_COUNTERS:
+        if not isinstance(level.get(counter), int) or isinstance(level.get(counter), bool):
+            level[counter] = 0
+    return level
+
+
+def _save_stats() -> None:
+    """Atomic like storage.save_json_atomic, but compact: this runs once per
+    request on the event loop, and json.dumps without indent uses the C
+    encoder, which the indented form does not. Reads STATS_FILE at call time
+    so a test can repoint it."""
+    path = STATS_FILE
+    payload = json.dumps(_stats, separators=(",", ":"))
+    fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".tmp-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(payload)
+        os.replace(tmp_path, path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+
+
+def _count_response(scope, feature: str, model: str, response) -> None:
+    """Add one API response's tokens and searches, under the model that served
+    it. Never raises: statistics must not be able to fail a request."""
+    try:
+        usage = response.usage
+        bucket = _stats_bucket(scope, feature, getattr(response, "model", None) or model)
+        bucket["input"] += getattr(usage, "input_tokens", 0) or 0
+        bucket["output"] += getattr(usage, "output_tokens", 0) or 0
+        bucket["cache_read"] += getattr(usage, "cache_read_input_tokens", 0) or 0
+        bucket["cache_write"] += getattr(usage, "cache_creation_input_tokens", 0) or 0
+        bucket["searches"] += _web_search_requests(response)
+    except Exception:
+        logger.warning("%s: could not count usage", feature, exc_info=True)
+
+
+def _count_call(scope, feature: str, model: str, *, failed: bool) -> None:
+    """Count one finished ask() and save. A failed call may have no tokens at
+    all: a timeout reports none, and a structured-output answer that fails
+    validation raises inside the SDK before its usage can be read. Never
+    raises."""
+    try:
+        bucket = _stats_bucket(scope, feature, model)
+        bucket["calls"] += 1
+        if failed:
+            bucket["failed"] += 1
+        # Same first day as usage_report(days=STATS_KEEP_DAYS).
+        cutoff = _utc_day(time.time() - (STATS_KEEP_DAYS - 1) * 86400)
+        for day in [d for d in _stats if d < cutoff]:
+            del _stats[day]
+        _save_stats()
+    except Exception:
+        logger.warning("%s: could not save usage statistics", feature, exc_info=True)
+
+
+def _cost(model: str, counters: dict) -> float | None:
+    """Estimated USD for one counter set, None if the model has no price."""
+    price = PRICES.get(model)
+    if price is None:
+        # The API may report a dated id ("<model>-20261101") for a model
+        # requested by its bare name.
+        price = next((p for known, p in PRICES.items() if model.startswith(known + "-")), None)
+    if price is None:
+        return None
+    tokens = (counters["input"], counters["output"], counters["cache_read"], counters["cache_write"])
+    return sum(n * p for n, p in zip(tokens, price)) / 1_000_000 + counters["searches"] * SEARCH_PRICE
+
+
+def _clean_counters(raw) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    return {
+        key: raw[key] if isinstance(raw.get(key), int) and not isinstance(raw.get(key), bool) else 0
+        for key in STATS_COUNTERS
+    }
+
+
+def usage_report(scope, days: int, now: float | None = None) -> dict:
+    """What the last `days` UTC days (today included) cost, estimated.
+
+    `scope` is a guild id, or None for every scope together (then the result
+    also has a per-scope breakdown under "scopes"). Returns:
+      since    - first day on file with data for this scope, or None
+      days     - [{"day", "cost", <counters>}], only days with data, oldest first
+      features - [{"feature", "model", "cost" (None = no price), <counters>}]
+      totals   - {"cost", "unpriced" (bool: some tokens have no price), <counters>}
+    """
+    if now is None:
+        now = time.time()
+    first = _utc_day(now - (days - 1) * 86400)
+    last = _utc_day(now)
+    wanted = None if scope is None else str(scope)
+
+    def zero():
+        return dict.fromkeys(STATS_COUNTERS, 0)
+
+    def add(into, counters):
+        for key in STATS_COUNTERS:
+            into[key] += counters[key]
+
+    per_day, per_feature, per_scope = {}, {}, {}
+    totals = zero()
+    total_cost, unpriced = 0.0, False
+    since = None
+    for day in sorted(_stats):
+        scopes = _stats[day]
+        if not isinstance(scopes, dict):
+            continue
+        if since is None and (scopes if wanted is None else scopes.get(wanted)):
+            since = day
+        if not (first <= day <= last):
+            continue
+        for scope_key, features in scopes.items():
+            if (wanted is not None and scope_key != wanted) or not isinstance(features, dict):
+                continue
+            for feature, models in features.items():
+                if not isinstance(models, dict):
+                    continue
+                for model, raw in models.items():
+                    counters = _clean_counters(raw)
+                    if counters is None:
+                        continue
+                    cost = _cost(model, counters)
+                    if cost is None:
+                        unpriced = unpriced or any(
+                            counters[k] for k in ("input", "output", "cache_read", "cache_write", "searches")
+                        )
+                    day_row = per_day.setdefault(day, {"day": day, "cost": 0.0, **zero()})
+                    feature_row = per_feature.setdefault(
+                        (feature, model), {"feature": feature, "model": model, "cost": None if cost is None else 0.0, **zero()}
+                    )
+                    scope_row = per_scope.setdefault(scope_key, {"scope": scope_key, "cost": 0.0, **zero()})
+                    for row in (day_row, feature_row, scope_row, totals):
+                        add(row, counters)
+                    if cost is not None:
+                        total_cost += cost
+                        day_row["cost"] += cost
+                        scope_row["cost"] += cost
+                        feature_row["cost"] += cost
+
+    def rounded(row):
+        if row.get("cost") is not None:
+            row["cost"] = round(row["cost"], 4)
+        return row
+
+    report = {
+        "since": since,
+        "days": [rounded(per_day[d]) for d in sorted(per_day)],
+        "features": [
+            rounded(row) for row in sorted(
+                per_feature.values(), key=lambda r: (-(r["cost"] or 0), r["feature"], r["model"])
+            )
+        ],
+        "totals": {"cost": round(total_cost, 4), "unpriced": unpriced, **totals},
+    }
+    if wanted is None:
+        report["scopes"] = [rounded(r) for r in sorted(per_scope.values(), key=lambda r: -r["cost"])]
+    return report

@@ -746,6 +746,7 @@ class Summary(commands.Cog):
                         max_tokens=MAX_TOKENS,
                         effort="medium",
                         log_name="Summary",
+                        scope=ctx.guild.id,
                     )
                 except llm.LLMUnavailable as e:
                     # A request that reached the model counts against quota
@@ -933,6 +934,7 @@ class Summary(commands.Cog):
                         effort="medium",
                         timeout=CATCHUP_TIMEOUT_SECONDS,
                         log_name="Catchup",
+                        scope=ctx.guild.id,
                     )
                 except llm.LLMUnavailable as e:
                     # Set before the reply, so a failed delivery can't undo it.

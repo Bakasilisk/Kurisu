@@ -230,6 +230,7 @@ class Explain(commands.Cog):
                     effort=EFFORT,
                     timeout=TIMEOUT_SECONDS,
                     log_name="Explain",
+                    scope=guild_id,
                 )
             except llm.LLMUnavailable as e:
                 await reply(_failure_message(e.reason))

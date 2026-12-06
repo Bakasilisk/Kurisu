@@ -398,7 +398,7 @@ def build_assessment_content(inp: AssessmentInput, image_block: dict | None = No
     return content
 
 
-async def request_assessment(inp: AssessmentInput, image_block: dict | None = None):
+async def request_assessment(inp: AssessmentInput, image_block: dict | None = None, scope=None):
     """One structured model call. Raises llm.LLMUnavailable on any failure
     (already logged by llm.ask). Shared by the cog and the live smoke test."""
     return await llm.ask(
@@ -410,6 +410,7 @@ async def request_assessment(inp: AssessmentInput, image_block: dict | None = No
         max_tokens=ASSESS_MAX_TOKENS,
         timeout=ASSESS_TIMEOUT_SECONDS,
         log_name="Cerberus/assess",
+        scope=scope,
     )
 
 
@@ -1045,7 +1046,7 @@ class Cerberus(commands.Cog):
             image_block = None
             if attachment is not None:
                 image_block = await llm.image_block_from_attachment(attachment)
-            return await request_assessment(inp, image_block)
+            return await request_assessment(inp, image_block, scope=guild_id)
         except asyncio.CancelledError:
             raise
         except Exception as e:
