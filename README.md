@@ -479,7 +479,13 @@ Kurisu answers in a few sentences, in her own voice and in the language you aske
 is public, on `/` as well as `.`. **Reply to her answer to keep talking** — anyone can, not just
 the person who asked. A conversation holds up to 4 questions and their answers; after that she
 asks for a fresh `/ask`. Replying to an older answer branches off from that point. Her answers
-ping nobody. She can't look things up or remember earlier conversations.
+ping nobody. She doesn't remember earlier conversations.
+
+**Web search.** When a question needs current facts (weather, news, prices, …), she may run one
+web search for it — at most one per question, and she decides herself whether it is needed. The
+sources (up to two links) appear in small print under the answer. Each server gets 40 searches
+per 24 hours (rolling; everyone's searches count, Manage Server and the bot owner included);
+once they are used up she answers without searching and says so when she would have needed to.
 
 One image per question is passed along (the first usable, non-spoilered attachment); it is only
 looked at for that question. Not available in age-restricted channels, nor where the bot can't
@@ -496,7 +502,8 @@ timed out on still counts; one that failed before reaching it does not. When a r
 answered (limit reached, conversation full, the service is down), she says so at most once every 10 minutes per member
 and otherwise stays quiet. Her voice is the tracked file `assets/chat/persona.md`; edit it and
 restart (or `.cog reload chat`) to change how she sounds. Can be disabled per server with
-`.feature disable chat`. Note: using it sends the question, the attached image, the asker's
+`.feature disable chat`. Note: a search sends her query to Anthropic's web search, and using
+chat at all sends the question, the attached image, the asker's
 display name and the conversation so far to the Anthropic API.
 
 ### Reminders

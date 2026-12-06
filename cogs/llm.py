@@ -43,6 +43,9 @@ class LLMUnavailable(Exception):
     def __init__(self, reason: str):
         super().__init__(reason)
         self.reason = reason
+        # Web searches that had already run when a tools request failed (they
+        # are billed either way); set by ask().
+        self.web_search_requests = 0
 
 
 # --- Client ----------------------------------------------------------------------
@@ -73,6 +76,27 @@ def get_client() -> AsyncAnthropic:
 last_usage: dict = {}
 
 
+_MAX_PAUSE_RESUMES = 3
+
+
+def _web_search_requests(response) -> int:
+    server_tool_use = getattr(response.usage, "server_tool_use", None)
+    return getattr(server_tool_use, "web_search_requests", 0) or 0
+
+
+def _web_sources(response) -> list[str]:
+    """URLs the answer's text cites, in order, without duplicates."""
+    urls: list[str] = []
+    for block in response.content:
+        if block.type != "text":
+            continue
+        for citation in getattr(block, "citations", None) or ():
+            url = getattr(citation, "url", None)
+            if url and url not in urls:
+                urls.append(url)
+    return urls
+
+
 async def ask(
     *,
     model: str,
@@ -82,6 +106,7 @@ async def ask(
     max_tokens: int = 4000,
     effort: str = "medium",
     schema=None,
+    tools=None,
     timeout: float | None = None,
     log_name: str = "LLM",
 ):
@@ -94,9 +119,29 @@ async def ask(
     single user turn.
     `messages`: instead of `content`, a ready list of {"role", "content"} turns
     ending with a user turn (a conversation). Exactly one of the two is given.
+    `tools`: server-side tool definitions (e.g. web search), text requests only.
+    A paused server-tool turn is resumed here, inside the same `timeout`;
+    `last_usage` then also reports `web_search_requests` and `web_sources`.
     `timeout`: overall wall-clock cap; None relies on the client's own timeout."""
+    searched = [0]
+    try:
+        return await _ask(
+            model=model, system=system, content=content, messages=messages,
+            max_tokens=max_tokens, effort=effort, schema=schema, tools=tools,
+            timeout=timeout, log_name=log_name, searched=searched,
+        )
+    except LLMUnavailable as e:
+        e.web_search_requests = searched[0]
+        raise
+
+
+async def _ask(*, model, system, content, messages, max_tokens, effort, schema, tools, timeout, log_name, searched):
+    """ask()'s body. `searched[0]` carries the running web search count out,
+    also when this raises."""
     if (content is None) == (messages is None):
         raise TypeError("ask() takes exactly one of content / messages")
+    if tools and schema is not None:
+        raise TypeError("ask() does not combine tools with schema")
     if messages is None:
         messages = [{"role": "user", "content": content}]
 
@@ -113,10 +158,28 @@ async def ask(
         system=system,
         messages=messages,
     )
-    if schema is None:
-        call = client.messages.create(**kwargs)
-    else:
-        call = client.messages.parse(output_format=schema, **kwargs)
+    if tools:
+        kwargs["tools"] = tools
+
+    async def request():
+        if schema is not None:
+            return await client.messages.parse(output_format=schema, **kwargs)
+        response = await client.messages.create(**kwargs)
+        if not tools:
+            return response
+        # A server-tool turn can come back paused: send it again with the
+        # paused response appended, unchanged, and the API resumes it.
+        # Each resume is a request of its own, so the searches add up.
+        searched[0] += _web_search_requests(response)
+        for _ in range(_MAX_PAUSE_RESUMES):
+            if response.stop_reason != "pause_turn":
+                break
+            kwargs["messages"] = [*kwargs["messages"], {"role": "assistant", "content": response.content}]
+            response = await client.messages.create(**kwargs)
+            searched[0] += _web_search_requests(response)
+        return response
+
+    call = request()
 
     # Most-specific-first: AuthenticationError/RateLimitError are APIStatusError
     # subclasses, and APITimeoutError is an APIConnectionError subclass.
@@ -155,6 +218,9 @@ async def ask(
         raise LLMUnavailable("empty") from None
 
     stop_reason = response.stop_reason
+    if stop_reason == "pause_turn":
+        logger.error("%s: turn still paused after %d resumes", log_name, _MAX_PAUSE_RESUMES)
+        raise LLMUnavailable("empty")
     if stop_reason == "refusal":
         logger.warning("%s: model refused (model=%s)", log_name, model)
         raise LLMUnavailable("refusal")
@@ -183,6 +249,8 @@ async def ask(
         cache_read_input_tokens=usage.cache_read_input_tokens or 0,
         cache_creation_input_tokens=usage.cache_creation_input_tokens or 0,
     )
+    if tools:
+        last_usage.update(web_search_requests=searched[0], web_sources=_web_sources(response))
     logger.info(
         "%s: model=%s input_tokens=%d output_tokens=%d",
         log_name, model, usage.input_tokens, usage.output_tokens,
