@@ -503,7 +503,15 @@ money, addresses, real names and anything about third parties; that is an instru
 model, not a filter, so mods should look at the list now and then. What the code itself
 guarantees is narrower: a note filed under a member can only come from that member's own
 message. A note filed under the server can still mention someone, or be nonsense a member
-talked her into. At most 5 notes per member
+talked her into. She may also correct herself: when a member contradicts a note about them ("my favourite is
+Ina, not Kronii"), she replaces that note instead of adding a second one. The code allows this
+only for a note she wrote herself about the member she is answering; the note keeps its number,
+and a replacement counts towards the daily limit like a new note. A mod's note, a server note
+or one about someone else is never replaced: next to a mod's note she can only add a second,
+possibly contradicting one, which a mod then has to tidy up. What she replaces a note with is
+again the model's decision, so a member could talk her into overwriting a correct note about
+themselves with nonsense, or a message in the channel could try to; she is told to ignore
+such requests, and `/mynotes` shows a member what she currently has. At most 5 notes per member
 per 24 hours are taken from one member's messages. There is no limit on how many notes are
 kept and nothing is deleted automatically.
 
