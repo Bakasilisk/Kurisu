@@ -99,7 +99,12 @@ LISTEN_MIN_MESSAGES = 20
 # LISTEN_CHANNELS only bounds the history requests; what bounds the cost is
 # LISTEN_TRANSCRIPT_CHARS (roughly 15-20k input tokens on LISTEN_MODEL).
 LISTEN_CHANNELS = 10
-LISTEN_MESSAGES_PER_CHANNEL = 100
+# 200 since 2026-12-07: over 90 days only the busiest channel (61% of all
+# messages) passed 100 in a 6-hour window (30% of windows; 100 saw 78% of its
+# messages, 200 sees 95%); no other channel came near it, so in effect this
+# only lets her read that one further back. LISTEN_TRANSCRIPT_CHARS still caps
+# the whole run (~800 lines at the server's ~47 characters per message).
+LISTEN_MESSAGES_PER_CHANNEL = 200
 LISTEN_TRANSCRIPT_CHARS = 60_000
 LISTEN_MAX_NOTES = 2
 LISTEN_QUOTE_MIN_CHARS = 8  # a note must quote this much of the line it cites

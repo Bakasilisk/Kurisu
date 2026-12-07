@@ -518,7 +518,7 @@ kept and nothing is deleted automatically.
 **Listening.** Where memory is on she also listens on her own, unless a mod turns that off:
 at most once every 6 hours per server, and only if at least 20 messages were written in
 eligible channels since the last run (and enough of them fall into the last 6 hours), she reads
-the newest messages (up to 100 each, text only, a member's repeated identical messages only once) of the public channels that were active, busiest
+the newest messages (up to 200 each, text only, a member's repeated identical messages only once) of the public channels that were active, busiest
 first, up to 10 channels and about 60,000 characters in all, and may keep up to 2 notes from them, under the same rules and the same daily
 limit per member as above. "Public" means a text channel `@everyone` can see (reading its history is only required of her, so a server that hides history from unverified members still counts); she never
 listens in age-restricted or private channels (or anywhere on a server that is age-restricted
