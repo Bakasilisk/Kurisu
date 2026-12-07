@@ -27,7 +27,7 @@ Every endpoint carries a documented sensitivity tier, `harmless`, `spicy`, `self
 | `/meta`, `/guilds`, `/overview`, `/growth`, `/top`, `/channels`, `/channels/{cid}`, `/voice`, `/leveling`, `/economy`, `/members/{uid}`, `/members/{uid}/series` | harmless |
 | `/activity`, `/quietest`, `/warnings`, `/security`, `/palantir`, `/verification`, `/moderation`, `/features`, `/export`, `/export/download` | spicy |
 | `/users/{uid}/reminders` | self |
-| `/memory`, `/memory/channels/{cid}`, `/memory/listen`, `/memory/notes`, `/memory/notes/{nid}`, `/guilds/{gid}/llm-usage` | manager |
+| `/memory`, `/memory/channels/{cid}`, `/memory/listen`, `/memory/listen/report`, `/memory/notes`, `/memory/notes/{nid}`, `/guilds/{gid}/llm-usage` | manager |
 | `/health`, `/llm-usage` | owner |
 
 **`manager` is the one tier the API enforces itself.** These endpoints (and the two export endpoints that take `requested_by`) require the acting user's id and check it live against Discord on every request: the bot owner, or a current member of the guild with Manage Server. A consumer must take that id from its own authenticated session, never from user input. `/llm-usage` (all guilds) is checked the same way against the bot owner alone.
@@ -770,6 +770,7 @@ Query: `requested_by` (required, see the manager tier), `period` = `week` | `mon
   "enabled": true,
   "listening": true,
   "note_limit": 200,
+  "channels_counted_at": "2026-12-07T19:30:02.118000+00:00",
   "channels": [
     {"id": "…", "name": "general", "category": "Text", "excluded": false, "eligible": true, "heard": 34, "read_limit": 200},
     {"id": "…", "name": "bot_spam", "category": null, "excluded": true, "eligible": true, "heard": 6, "read_limit": null},
@@ -783,7 +784,8 @@ Query: `requested_by` (required, see the manager tier), `period` = `week` | `mon
 
 - `notes` is newest first (`ts` is `null` only for a note whose stored time is unusable). `about` is the member the note is about, or `null` for a note about the server; `by` is the member whose message produced it (`source: "auto"`, written by Kurisu while answering that member, or `source: "listen"`, written by her from a public channel she read on her own) or the mod who entered or last edited it (`source: "mod"`). `channel` is `{"id", "name"}` for a `listen` note (`name` is `null` once the channel is gone); a `listen` note a mod edited becomes `source: "mod"` and keeps its `channel`, so `mod` plus a `channel` means "originally overheard there". Otherwise `null`. Both are [user objects](#shared-objects); someone who left has `name: "Unknown"`.
 - `enabled: false` means she neither reads nor takes notes; the stored ones are kept. `listening` says whether she also takes notes from public channels on her own; it only has an effect while `enabled` is true. Who opted out is not exposed.
-- `channels` lists, in the server's channel order, every text channel she could listen in (`eligible: true`: a plain text channel @everyone can see, not age-restricted, whose history she can read), each with whether a mod `excluded` it; after them every excluded channel that no longer qualifies or was deleted (`eligible: false`, `excluded: true`, `name`/`category` `null` once the channel is gone), so a stale exclusion can still be lifted. `category` is the channel's category name or `null`. `heard` is how many messages she counted there since her last listening run (in memory only, so it starts over when the bot or the `chat` cog restarts). `read_limit` is how many of a channel's newest messages the next run would read as things stand: 200 for the busiest channel by `heard`, 100 for the others she would read (at most 10), `null` where she wouldn't read at all (excluded, not eligible, nothing heard, or past the tenth). Both are `0`/`null` in an older bot that predates them. The field is **absent** (not empty) while the running `chat` cog predates it; a consumer should then hide the section.
+- `channels` lists, in the server's channel order, every text channel she could listen in (`eligible: true`: a plain text channel @everyone can see, not age-restricted, whose history she can read), each with whether a mod `excluded` it; after them every excluded channel that no longer qualifies or was deleted (`eligible: false`, `excluded: true`, `name`/`category` `null` once the channel is gone), so a stale exclusion can still be lifted. `category` is the channel's category name or `null`. `heard` is how many usable lines the channel had in the 6 hours before `channels_counted_at` — lines a run would actually send: messages of members (not bots, no system messages, not empty), opted-out members left out, a member's repeated identical message counted once; at most 200, since that is as far back as she reads. `read_limit` is how many of the channel's newest messages a run would read by those counts: 200 for the channel with the most, 100 for the others up to the tenth, `null` where she wouldn't read at all (excluded, not eligible, no lines, or past the tenth). Both come from her last read of the channels (an automatic check every 30 minutes while a run is due, or a manual run), are not live counts, and are `0`/`null` for a channel that wasn't part of it. Both are `0`/`null` in an older bot that predates them. The field is **absent** (not empty) while the running `chat` cog predates it; a consumer should then hide the section.
+- `channels_counted_at` (ISO 8601, UTC) is when she last read the channels, which `heard` and `read_limit` refer to; `null` until the first read since the bot or the `chat` cog started (the counts are in memory only), and in an older bot.
 - `503 {"error": "chat unavailable"}` if the `chat` cog isn't loaded (all memory endpoints).
 
 ### PUT `/api/guilds/{gid}/memory`
@@ -802,7 +804,7 @@ Query: `requested_by` (required, see the manager tier), `period` = `week` | `mon
 
 **Tier: manager.** Body `{"requested_by": "<uid>"}`. Starts a listening run now, the same as `/memory listen now` in Discord, and answers `202 {"state": "running"}` at once; the run itself takes up to about 3 minutes, so poll the `GET` below until `state` is `idle`.
 
-Unlike the automatic run (at most every 6 hours, and only after 20 counted messages), a manual run ignores the message count and the interval. It reads every channel she may listen in (`eligible` and not `excluded` in `/memory`'s `channels`), up to 200 messages of the last 6 hours each, keeps the 10 with the most messages (200 from the busiest, the newest 100 from each of the others), and sends a request only if at least 5 usable lines remain. Opted-out members, the character limit and the note rules apply as always. It books the run before reading anything (the next automatic run is 6 hours later at the earliest) and costs as much as an automatic one.
+The automatic run, once 6 hours have passed since the last run, reads the channels every 30 minutes and goes ahead only when they hold at least 20 usable lines from the last 6 hours; a manual run ignores the interval and needs only 5. Both read the same way: every channel she may listen in (`eligible` and not `excluded` in `/memory`'s `channels`), up to 200 messages of the last 6 hours each, keep the 10 with the most usable lines (200 from the busiest, the newest 100 from each of the others), and send a request only if at least the minimum of usable lines remains. Opted-out members, the character limit and the note rules apply as always. It books the run before reading anything (the next automatic run is 6 hours later at the earliest) and costs as much as an automatic one.
 
 - `409 {"error": "disabled"}`: chat is disabled for the guild, the bot has no API key, or memory is off.
 - `409 {"error": "off"}`: listening is off.
@@ -819,14 +821,41 @@ The bot logs `listening run started by mod <requested_by> in guild <gid> (web)` 
 ```json
 {
   "state": "running",
-  "last": {"outcome": "ok", "lines": 312, "channels": 4, "notes": 1, "at": "2026-12-07T19:12:03.512000+00:00", "via": "web"},
+  "last": {"outcome": "ok", "lines": 312, "channels": 4, "notes": 1, "at": "2026-12-07T19:12:03.512000+00:00", "via": "web", "min_lines": 5, "note_ids": [41]},
   "retry_after": 840
 }
 ```
 
 - `state`: `running` while a run (automatic or manual) is going on in the guild, else `idle`. It is `running` from the moment the `POST` above has answered `202`.
-- `last`: the last run that got past its checks, or `null` (none since the bot or the `chat` cog started; in memory only). `outcome` is `ok` (the request went through; `notes` is how many it kept, possibly 0), `quiet` (fewer usable lines than needed: 5 for a manual run, 20 for an automatic one; nothing was sent), `failed` (the request didn't go through; nothing was kept), or `off` / `disabled` (a mod switched listening or memory off while it ran). `lines` is the number of usable lines in the transcript and `channels` how many channels they came from (both as far as the run got). `at` is when it ended (ISO 8601, UTC). `via` is `discord` or `web` for a run a mod started, `auto` for the automatic one.
+- `last`: the last booked run, or `null` if there never was one. It is the newest entry of the run log stored with her notes, so it survives restarts. A run is booked when a mod starts it, and an automatic one only once its read found enough lines — an automatic check that found too few is not a run and isn't logged. `outcome` is `ok` (the request went through; `notes` is how many it kept, possibly 0, and `note_ids` their ids), `quiet` (fewer usable lines than `min_lines`, which is 5 for a manual run and 20 for an automatic one; nothing was sent), `failed` (the request didn't go through; nothing was kept), or `off` / `disabled` (a mod switched listening or memory off while it ran). `lines` is the number of usable lines in the transcript and `channels` how many channels they came from (both as far as the run got). `at` is when it ended (ISO 8601, UTC). `via` is `discord` or `web` for a run a mod started, `auto` for the automatic one.
 - `retry_after`: seconds until the 15-minute cooldown allows a manual run, `0` if it does now (the other refusals of the `POST` aren't reflected here).
+- `503 {"error": "chat unavailable"}` also if the running `chat` cog predates this endpoint.
+
+### GET `/api/guilds/{gid}/memory/listen/report`
+
+**Tier: manager.** Query `requested_by`, optional `days` (an integer, default `7`, clamped to 1–30; anything else falls back to 7 silently, like `period` elsewhere). What listening did and cost over the last `days` UTC days, today included:
+
+```json
+{
+  "days": 7,
+  "model": "claude-fable-5-2",
+  "effort": "medium",
+  "totals": {"runs": 9, "lines": 2140, "notes": 5, "notes_kept": 3, "notes_edited": 1, "notes_deleted": 1, "calls": 9, "input": 141020, "output": 18230, "cost": 1.8574, "cost_per_kept_note": 0.6191},
+  "per_day": [
+    {"day": "2026-12-06", "runs": 4, "lines": 980, "notes": 2, "calls": 4, "input": 63100, "output": 8020, "cost": 0.8256}
+  ],
+  "runs": [
+    {"at": "2026-12-07T19:12:03.512000+00:00", "via": "auto", "outcome": "ok", "lines": 312, "channels": 4, "notes": 1, "min_lines": 20, "note_ids": [41], "notes_kept": 1, "notes_edited": 0, "notes_deleted": 0}
+  ]
+}
+```
+
+- `model` and `effort` are what listening runs on now (not necessarily what every run in the window used).
+- Runs come from the run log stored with her notes (the last 200 booked runs per guild, see `last` above) and count on the UTC day of their `at`. `runs` is newest first and holds at most 20 of them; `totals` and `per_day` cover all runs in the window. Fields as in `last`.
+- What became of a run's notes, by id: `notes_kept` — the note is still there as hers (`source: "listen"`); `notes_edited` — it is still there but a mod changed it (`source: "mod"`); `notes_deleted` — it is gone. Per run and summed in `totals`.
+- `calls`, `input`, `output` and `cost` come from the LLM usage statistics of the `Chat/listen` feature in this guild (the same figures as in [`/guilds/{gid}/llm-usage`](#get-apiguildsgidllm-usage), all models together): API calls, uncached input tokens and output tokens (thinking included), and the estimated cost in USD. Cache reads and writes are priced into `cost` but not listed. A run that failed before the API answered may count a call without tokens.
+- `per_day` is oldest first and lists every day in the window that has runs or usage.
+- `cost` is `null` where it can't be priced: a day with tokens of a model without a price, every total that includes such a day, or everywhere while the bot's LLM helper predates this report (it is loaded at bot start, so until the next restart; the token counts are then `0` too). `cost_per_kept_note` is `cost / notes_kept` when both are above 0, else `null`.
 - `503 {"error": "chat unavailable"}` also if the running `chat` cog predates this endpoint.
 
 ### POST `/api/guilds/{gid}/memory/notes`

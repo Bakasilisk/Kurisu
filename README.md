@@ -516,8 +516,11 @@ per 24 hours are taken from one member's messages. There is no limit on how many
 kept and nothing is deleted automatically.
 
 **Listening.** Where memory is on she also listens on her own, unless a mod turns that off:
-at most once every 6 hours per server, and only if at least 20 messages were written in
-eligible channels since the last run (and enough of them fall into the last 6 hours), she reads
+at most once every 6 hours per server. Nothing is counted in the meantime: once 6 hours have
+passed since the last run, she reads the eligible channels back over the last 6 hours every 30
+minutes, and only when they hold at least 20 usable lines (messages of members with text,
+opted-out members left out, a member's repeated identical message once) does the run go ahead;
+a check that finds fewer costs nothing but the reads and is tried again 30 minutes later. A run uses
 the newest messages (up to 100 each, 200 from the busiest, text only, a member's repeated identical messages only once) of the public channels that were active, busiest
 first, up to 10 channels and about 60,000 characters in all, and may keep up to 2 notes from them, under the same rules and the same daily
 limit per member as above. "Public" means a text channel `@everyone` can see (reading its history is only required of her, so a server that hides history from unverified members still counts); she never
@@ -535,14 +538,20 @@ active channel instead of the two busiest, and `claude-fable-5-2` every 6 hours 
 `claude-opus-5-5` every 3.
 
 A mod can also start a run at once with `memory listen now` (or the "Listen now" button in
-kurisu-web) instead of waiting for 20 messages and the 6 hours. Because the message count starts
-over whenever the bot restarts, such a run doesn't use it: it reads every public channel she may
-listen in, keeps the 10 with the most messages in the last 6 hours (200 from the busiest, 100 from
-each of the others) and needs only 5 usable lines; with fewer nothing is sent. Everything else
+kurisu-web) instead of waiting for the 6 hours. It reads the channels the same way, keeps the 10
+with the most usable lines in the last 6 hours (200 from the busiest, 100 from each of the others)
+and needs only 5 usable lines instead of 20; with fewer nothing is sent. Everything else
 applies as above: memory and listening must be on, excluded channels and opted-out members stay
 out, the same character limit. A manual run counts as a regular one (the next automatic run comes
 6 hours later at the earliest), costs the same (very roughly 20 to 30 cents on a busy server), and
 there is at most one per server every 15 minutes, and none while a run is going on.
+
+Every run that went ahead (automatic or manual) is logged with her notes in `chat_memory.json`,
+the last 200 per server: when, how it was started, how it went, how many lines it read and which
+notes it kept. kurisu-web shows that log as a report for the last 1 to 30 days — runs, lines,
+notes, what became of those notes since (still hers, edited by a mod, or deleted), and the
+`Chat/listen` API calls, tokens and estimated cost per day and per kept note. Its channel list
+shows, per channel, the usable lines of her last read and how far a run would read there.
 
 When a conversation starts she is given every note about the server and about the members
 taking part (the asker, the authors in the channel context, and anyone who replies later) and

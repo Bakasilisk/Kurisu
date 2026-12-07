@@ -784,3 +784,44 @@ def usage_report(scope, days: int, now: float | None = None) -> dict:
     if wanted is None:
         report["scopes"] = [rounded(r) for r in sorted(per_scope.values(), key=lambda r: -r["cost"])]
     return report
+
+
+def feature_days(scope, feature: str, days: int, now: float | None = None) -> list[dict]:
+    """One feature's usage per UTC day over the last `days` days (today
+    included), all models together: [{"day", "calls", "input", "output",
+    "cache_read", "cache_write", "cost"}], only days with data, oldest first.
+    `scope` is a guild id, or None for "global". `cost` is None for a day
+    with tokens of a model that has no price. Reads only."""
+    if now is None:
+        now = time.time()
+    first = _utc_day(now - (days - 1) * 86400)
+    last = _utc_day(now)
+    wanted = "global" if scope is None else str(scope)
+    rows = []
+    for day in sorted(_stats):
+        if not (first <= day <= last) or not isinstance(_stats[day], dict):
+            continue
+        features = _stats[day].get(wanted)
+        models = features.get(feature) if isinstance(features, dict) else None
+        if not isinstance(models, dict):
+            continue
+        row = {"day": day, "calls": 0, "input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "cost": 0.0}
+        found = False
+        for model, raw in models.items():
+            counters = _clean_counters(raw)
+            if counters is None:
+                continue
+            found = True
+            for key in ("calls", "input", "output", "cache_read", "cache_write"):
+                row[key] += counters[key]
+            cost = _cost(model, counters)
+            if cost is None:
+                if any(counters[k] for k in ("input", "output", "cache_read", "cache_write", "searches")):
+                    row["cost"] = None
+            elif row["cost"] is not None:
+                row["cost"] += cost
+        if found:
+            if row["cost"] is not None:
+                row["cost"] = round(row["cost"], 4)
+            rows.append(row)
+    return rows

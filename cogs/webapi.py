@@ -188,6 +188,7 @@ class WebAPI(commands.Cog):
         r.add_put("/api/guilds/{gid}/memory/channels/{cid}", self._handle_listen_channel_set)
         r.add_post("/api/guilds/{gid}/memory/listen", self._handle_listen_start)
         r.add_get("/api/guilds/{gid}/memory/listen", self._handle_listen_status)
+        r.add_get("/api/guilds/{gid}/memory/listen/report", self._handle_listen_report)
 
     # --- Lifecycle ------------------------------------------------------
 
@@ -1295,6 +1296,12 @@ class WebAPI(commands.Cog):
             "listening": state["listen"],
             "note_limit": cog.NOTE_CHAR_LIMIT,
             "notes": [self._note_json(guild, n) for n in state["notes"]],
+            # When the channels' `heard` counts were taken; None until the
+            # first read since the chat cog loaded (or in an older cog).
+            "channels_counted_at": (
+                self._iso_or_none(state["channels_counted_at"])
+                if state.get("channels_counted_at") is not None else None
+            ),
         }
         # A Chat cog loaded before listen_channels existed: the field is left
         # out, and the frontend hides the section.
@@ -1426,8 +1433,35 @@ class WebAPI(commands.Cog):
                 "notes": last["notes"],
                 "at": self._iso_or_none(last["at"]),
                 "via": last["via"],
+                "min_lines": last.get("min_lines", 0),
+                "note_ids": list(last.get("note_ids", [])),
             }
         return web.json_response({"state": state["state"], "last": last, "retry_after": state["retry_after"]})
+
+    @staticmethod
+    def _report_days_param(request: web.Request) -> int:
+        """`days` for the listening report: 1 to 30, default 7; anything
+        unusable is the default, silently like _period_param."""
+        try:
+            days = int(request.query.get("days", ""))
+        except ValueError:
+            return 7
+        return max(1, min(30, days))
+
+    async def _handle_listen_report(self, request: web.Request):
+        guild, _, err = await self._manager_or_error(request)
+        if err:
+            return err
+        cog, err = self._chat_cog()
+        if err:
+            return err
+        listen_report = getattr(cog, "listen_report", None)
+        if listen_report is None:
+            # A Chat cog loaded before the report existed.
+            return web.json_response({"error": "chat unavailable"}, status=503)
+        report = listen_report(guild, self._report_days_param(request))
+        runs = [{**run, "at": self._iso_or_none(run["at"])} for run in report["runs"]]
+        return web.json_response({**report, "runs": runs})
 
     async def _handle_note_add(self, request: web.Request):
         body, err = await self._json_body(request)
