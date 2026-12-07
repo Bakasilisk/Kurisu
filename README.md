@@ -910,6 +910,20 @@ archiving is turned on.
      launch in one step — on a first run with no `.env` it creates one and exits, so fill in
      your token and run it again.
 
+## Tests
+
+`tests/` holds offline checks for the chat cog (answers, notes, listening), the usage
+statistics, `/summary`, the name triggers and the web API. They never start the bot: Discord
+objects and Claude's answers are fakes, and the data files are redirected to a temp folder.
+
+```bash
+.venv/bin/python tests/run.py            # all checks, about a minute
+.venv/bin/python tests/run.py listen     # only those whose file name contains "listen"
+```
+
+A check passes if it exits 0 and prints no `FAIL` line. They cover the rules in the code
+(what is sent, who a note belongs to, limits, permissions), not how good an answer or a note is.
+
 ## Running as a Background Service (systemd)
 
 Running `python bot.py` or `./runbot.sh` directly ties the bot to your terminal session —
