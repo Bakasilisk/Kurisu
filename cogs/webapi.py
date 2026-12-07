@@ -145,6 +145,10 @@ class WebAPI(commands.Cog):
         self._db_lock = threading.Lock()
         self._db = self._connect_db()
         self._runner: web.AppRunner | None = None
+        # Listening runs started over the web. Held only so the garbage
+        # collector can't drop a running task; they belong to the Chat cog
+        # and are never cancelled here.
+        self._listen_tasks: set[asyncio.Task] = set()
 
         self.app = web.Application(middlewares=[self._auth_middleware])
         r = self.app.router
@@ -182,6 +186,8 @@ class WebAPI(commands.Cog):
         r.add_patch("/api/guilds/{gid}/memory/notes/{nid}", self._handle_note_edit)
         r.add_delete("/api/guilds/{gid}/memory/notes/{nid}", self._handle_note_delete)
         r.add_put("/api/guilds/{gid}/memory/channels/{cid}", self._handle_listen_channel_set)
+        r.add_post("/api/guilds/{gid}/memory/listen", self._handle_listen_start)
+        r.add_get("/api/guilds/{gid}/memory/listen", self._handle_listen_status)
 
     # --- Lifecycle ------------------------------------------------------
 
@@ -1273,6 +1279,8 @@ class WebAPI(commands.Cog):
     # The only endpoints besides the export start that change anything. Every
     # change goes through the Chat cog's mod_* methods (the /memory commands
     # use the same ones), which log who changed which note - never its text.
+    # The listening run (POST memory/listen) goes through Chat.listen_now,
+    # which `/memory listen now` uses too.
 
     async def _handle_memory(self, request: web.Request):
         guild, _, err = await self._manager_or_error(request)
@@ -1370,6 +1378,56 @@ class WebAPI(commands.Cog):
                 "read_limit": None,
             }
         return web.json_response(self._listen_channel_json(entry))
+
+    async def _handle_listen_start(self, request: web.Request):
+        """Start a listening run now. It can take minutes, longer than the
+        frontend waits, so it runs as a task and the GET below is polled."""
+        body, err = await self._json_body(request)
+        if err:
+            return err
+        guild, uid, err = await self._manager_or_error(request, body)
+        if err:
+            return err
+        cog, err = self._chat_cog()
+        if err:
+            return err
+        if getattr(cog, "listen_now", None) is None:
+            # A Chat cog loaded before manual runs existed.
+            return web.json_response({"error": "chat unavailable"}, status=503)
+        # Checked here so a refusal comes back at once; listen_now checks
+        # again, with nothing awaited in between.
+        blocked = cog.listen_now_blocked(guild)
+        if blocked is not None:
+            return web.json_response(blocked, status=409)
+        # listen_now marks the guild busy when called, so the state is
+        # "running" before this answer goes out.
+        task = asyncio.create_task(cog.listen_now(guild, uid, via="web"))
+        self._listen_tasks.add(task)
+        task.add_done_callback(self._listen_tasks.discard)
+        return web.json_response({"state": "running"}, status=202)
+
+    async def _handle_listen_status(self, request: web.Request):
+        guild, _, err = await self._manager_or_error(request)
+        if err:
+            return err
+        cog, err = self._chat_cog()
+        if err:
+            return err
+        listen_state = getattr(cog, "listen_state", None)
+        if listen_state is None:
+            return web.json_response({"error": "chat unavailable"}, status=503)
+        state = listen_state(guild.id)
+        last = state["last"]
+        if last is not None:
+            last = {
+                "outcome": last["outcome"],
+                "lines": last["lines"],
+                "channels": last["channels"],
+                "notes": last["notes"],
+                "at": self._iso_or_none(last["at"]),
+                "via": last["via"],
+            }
+        return web.json_response({"state": state["state"], "last": last, "retry_after": state["retry_after"]})
 
     async def _handle_note_add(self, request: web.Request):
         body, err = await self._json_body(request)

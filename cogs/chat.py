@@ -9,7 +9,8 @@ the server or about one member, which mods manage with the `memory` commands.
 
 She also listens: every few hours, where memory and listening are on, she
 reads a stretch of the active public channels and may keep a note or two
-from it (see "Listening" below). Nothing of what she read is stored.
+from it (see "Listening" below). A mod can start such a run at once
+(`/memory listen now`, or kurisu-web). Nothing of what she read is stored.
 """
 
 import logging
@@ -120,6 +121,12 @@ LISTEN_MODEL = llm.MODEL_BEST
 LISTEN_EFFORT = "medium"
 LISTEN_MAX_TOKENS = 8000
 LISTEN_TIMEOUT_SECONDS = 180
+# A run a mod starts (`/memory listen now`, kurisu-web's button) skips the
+# message count and the interval, so it needs its own brakes: at least this
+# many usable lines (fewer aren't worth a request) and at most one run per
+# guild in this many seconds, measured from `listen_at` like the interval.
+LISTEN_MANUAL_MIN_LINES = 5
+LISTEN_MANUAL_COOLDOWN_SECONDS = 15 * 60
 # She gets every note about the server and about the members taking part and
 # picks what matters herself. This only keeps a request inside the context
 # window: past it the newest notes go along and the log says so.
@@ -622,6 +629,48 @@ def listen_read_limit(rank: int) -> int:
     return LISTEN_MESSAGES_BUSIEST if rank == 0 else LISTEN_MESSAGES_PER_CHANNEL
 
 
+async def _resolved(value):
+    """An awaitable of `value`, for a refusal from Chat.listen_now."""
+    return value
+
+
+def _count(n: int, word: str) -> str:
+    return f"{n} {word}" if n == 1 else f"{n} {word}s"
+
+
+def _minutes(seconds: int) -> str:
+    minutes = max(1, -(-int(seconds) // 60))  # rounded up, never "0 minutes"
+    return _count(minutes, "minute")
+
+
+def listen_now_message(result: dict) -> str:
+    """What `/memory listen now` answers for a result of Chat.listen_now: a
+    run's {"outcome", ...} or a refusal's {"error", ...}."""
+    what = result.get("error") or result.get("outcome")
+    if what == "ok":
+        return (
+            f"Read {_count(result['lines'], 'line')} from {_count(result['channels'], 'channel')}; "
+            f"kept {_count(result['notes'], 'note')}."
+        )
+    if what == "quiet":
+        return (
+            f"Only {_count(result['lines'], 'usable line')} in the last {LISTEN_INTERVAL_SECONDS // 3600} hours, "
+            f"she needs at least {LISTEN_MANUAL_MIN_LINES}."
+        )
+    if what == "early":
+        wait = result.get("retry_after", 0)
+        ago = max(0, LISTEN_MANUAL_COOLDOWN_SECONDS - wait)
+        ago_text = "less than a minute" if ago < 60 else _count(ago // 60, "minute")
+        return f"She listened {ago_text} ago; try again in {_minutes(wait)}."
+    if what == "busy":
+        return "She is listening right now."
+    if what == "off":
+        return "Listening is off here."
+    if what == "disabled":
+        return "Memory is off here."
+    return "The request didn't go through; nothing was kept."
+
+
 def build_listen_transcript(channels, optout, limit: int = LISTEN_TRANSCRIPT_CHARS) -> tuple[str, dict, dict]:
     """The <overheard> block for `channels` ([(channel, messages oldest
     first)]), where each line came from ({line number: (author id, channel
@@ -856,6 +905,13 @@ class Chat(commands.Cog):
         self._heard: dict[int, dict[int, int]] = {}
         # guild id -> what the last listening tick returned, for the log.
         self._listen_outcome: dict[int, str] = {}
+        # Guilds with a listening run in progress, automatic or manual; a
+        # second run there is refused ("busy") until the first is done.
+        self._listening: set[int] = set()
+        # guild id -> the last run that got past its checks: {"outcome",
+        # "lines", "channels", "notes", "at" (epoch), "via" ("auto" |
+        # "discord" | "web")}. In memory only, for kurisu-web's status poll.
+        self._listen_last: dict[int, dict] = {}
 
     async def cog_load(self):
         # Started here, not in __init__: a loop needs the running event loop.
@@ -974,11 +1030,15 @@ class Chat(commands.Cog):
 
     def _listen_gate(self, guild_id: int) -> tuple[dict | None, str]:
         """The guild's memory if she may listen there right now, else (None,
-        why). Asked again after every wait inside a run."""
+        why): "disabled" while memory can't work at all (no API key, chat off
+        for the guild, memory off), "off" while only listening is off. Asked
+        again after every wait inside a run."""
         if not llm.configured() or not cog_enabled(self.bot, guild_id, "chat"):
             return None, "disabled"
         memory = guild_memory(self._memory, guild_id)
-        if not memory["enabled"] or not memory["listen"]:
+        if not memory["enabled"]:
+            return None, "disabled"
+        if not memory["listen"]:
             return None, "off"
         return memory, ""
 
@@ -995,9 +1055,20 @@ class Chat(commands.Cog):
                 busy.append((channel, count))
         return busy[:LISTEN_CHANNELS]
 
+    def _book_run(self, guild, memory, now: float) -> None:
+        """Booked before anything is fetched or sent: whatever happens next,
+        this guild is not tried again before the interval (or a manual run's
+        cooldown) is over, and counting starts over."""
+        memory["listen_at"] = now
+        self._heard.pop(guild.id, None)
+        self._save_memory()
+
     async def _listen_once(self, guild, now: float | None = None) -> str:
-        """One listening run for `guild` if one is due. Returns what happened
-        ("ok", or why nothing ran) for the log and the tests."""
+        """One automatic listening run for `guild` if one is due. Returns what
+        happened ("ok", or why nothing ran) for the log and the tests."""
+        if guild.id in self._listening:
+            # A manual run is going on there; it books listen_at itself.
+            return "busy"
         if now is None:
             now = time.time()
         memory, why = self._listen_gate(guild.id)
@@ -1010,37 +1081,49 @@ class Chat(commands.Cog):
         busy = self._busy_channels(guild, memory)
         if sum(count for _, count in busy) < LISTEN_MIN_MESSAGES:
             return "quiet"
-        # Booked before anything is fetched or sent: whatever happens next,
-        # this guild is not tried again before the interval is over.
-        memory["listen_at"] = now
-        self._heard.pop(guild.id, None)
-        self._save_memory()
+        self._listening.add(guild.id)
+        try:
+            self._book_run(guild, memory, now)
+            after = discord.utils.utcnow() - timedelta(seconds=LISTEN_INTERVAL_SECONDS)
+            channels = []
+            for rank, (channel, _) in enumerate(busy):
+                try:
+                    messages = [
+                        m async for m in channel.history(
+                            limit=listen_read_limit(rank), after=after, oldest_first=False
+                        )
+                    ]
+                except Exception:
+                    logger.warning("Chat: could not read channel %s to listen", channel.id, exc_info=True)
+                    continue
+                channels.append((channel, list(reversed(messages))))
+            result = await self._listen_run(guild, channels, LISTEN_MIN_MESSAGES)
+        finally:
+            self._listening.discard(guild.id)
+        self._listen_last[guild.id] = {**result, "at": time.time(), "via": "auto"}
+        return result["outcome"]
 
-        after = discord.utils.utcnow() - timedelta(seconds=LISTEN_INTERVAL_SECONDS)
-        channels = []
-        for rank, (channel, _) in enumerate(busy):
-            try:
-                messages = [
-                    m async for m in channel.history(
-                        limit=listen_read_limit(rank), after=after, oldest_first=False
-                    )
-                ]
-            except Exception:
-                logger.warning("Chat: could not read channel %s to listen", channel.id, exc_info=True)
-                continue
-            channels.append((channel, list(reversed(messages))))
-        # The fetches above waited: a mod may have switched something since.
-        # From here to the request nothing waits.
+    async def _listen_run(self, guild, channels, min_lines: int) -> dict:
+        """The part of a run both ways share, after the fetches: `channels`
+        ([(channel, messages oldest first)], busiest first) become a
+        transcript, and with at least `min_lines` usable lines a request
+        whose notes are kept. Returns {"outcome", "lines", "channels",
+        "notes"}."""
+        result = {"outcome": "", "lines": 0, "channels": 0, "notes": 0}
+        # The fetches before this waited: a mod may have switched something
+        # since. From here to the request nothing waits.
         memory, why = self._listen_gate(guild.id)
         if memory is None:
-            return why
+            return {**result, "outcome": why}
         channels = [(c, m) for c, m in channels if listen_channel_ok(c, guild, set(memory["listen_exclude"]))]
         transcript, sources, authors = build_listen_transcript(channels, memory["optout"])
-        if len(sources) < LISTEN_MIN_MESSAGES:
-            return "quiet"
+        result["lines"] = len(sources)
+        result["channels"] = len({channel_id for _, channel_id, _ in sources.values()})
+        if len(sources) < min_lines:
+            return {**result, "outcome": "quiet"}
         known, _ = notes_block(candidate_notes(memory, authors), authors)
         try:
-            result = await llm.ask(
+            answer = await llm.ask(
                 model=LISTEN_MODEL,
                 system=LISTEN_RULES,
                 content=f"{known}\n\n{transcript}",
@@ -1052,14 +1135,14 @@ class Chat(commands.Cog):
                 scope=guild.id,
             )
         except llm.LLMUnavailable:
-            return "failed"
+            return {**result, "outcome": "failed"}
         # State may have changed while the request ran.
         memory, why = self._listen_gate(guild.id)
         if memory is None:
-            return why
+            return {**result, "outcome": why}
         stored = 0
         for fields in accept_listen_notes(
-            result, sources, optout=memory["optout"], excluded=memory["listen_exclude"]
+            answer, sources, optout=memory["optout"], excluded=memory["listen_exclude"]
         ):
             note, why = add_note(memory, source="listen", now=time.time(), **fields)
             if note is None:
@@ -1074,7 +1157,105 @@ class Chat(commands.Cog):
         if stored:
             self._save_memory()
         logger.info("Chat: listened in guild %s, %d lines, %d notes kept", guild.id, len(sources), stored)
-        return "ok"
+        return {**result, "outcome": "ok", "notes": stored}
+
+    def _manual_retry_after(self, memory) -> int:
+        """Seconds until a manual run is allowed again by the cooldown; 0 now."""
+        left = LISTEN_MANUAL_COOLDOWN_SECONDS - (time.time() - memory["listen_at"])
+        return max(0, min(LISTEN_MANUAL_COOLDOWN_SECONDS, int(-(-left // 1))))
+
+    def listen_now_blocked(self, guild) -> dict | None:
+        """None if a mod may start a listening run in `guild` now, else
+        {"error": "disabled" | "off" | "busy" | "early"}, "early" with
+        "retry_after" (seconds). Waits for nothing, so a caller can check and
+        start without anything changing in between (kurisu-web's POST)."""
+        memory, why = self._listen_gate(guild.id)
+        if memory is None:
+            return {"error": why}
+        if guild.id in self._listening:
+            return {"error": "busy"}
+        wait = self._manual_retry_after(memory)
+        if wait > 0:
+            return {"error": "early", "retry_after": wait}
+        return None
+
+    def listen_state(self, guild_id: int) -> dict:
+        """{"state": "running" | "idle", "last": the last run (see
+        _listen_last) or None, "retry_after": seconds until the cooldown
+        allows a manual run, 0 now}. Reads only (beyond guild_memory's
+        repair), for kurisu-web's status poll."""
+        last = self._listen_last.get(guild_id)
+        return {
+            "state": "running" if guild_id in self._listening else "idle",
+            "last": dict(last) if last is not None else None,
+            "retry_after": self._manual_retry_after(guild_memory(self._memory, guild_id)),
+        }
+
+    def listen_now(self, guild, mod_id: int, *, via: str):
+        """A listening run a mod started (`via` "discord" or "web"): no message
+        count and no interval, but the gate, the channel checks and the
+        transcript limit as always, LISTEN_MANUAL_MIN_LINES and the cooldown.
+        Returns an awaitable of the result (listen_now_blocked's refusal, or
+        _listen_run's dict). Deliberately not `async def`: the check, the
+        "busy" mark and the booking happen right here, when it is called, so
+        a task created from it is "running" before it is first scheduled.
+        The awaitable must be awaited (or made a task), or the guild stays
+        busy."""
+        blocked = self.listen_now_blocked(guild)
+        if blocked is not None:
+            return _resolved(blocked)
+        memory, _ = self._listen_gate(guild.id)
+        self._listening.add(guild.id)
+        try:
+            self._book_run(guild, memory, time.time())
+        except BaseException:
+            self._listening.discard(guild.id)
+            raise
+        logger.info("Chat: listening run started by mod %s in guild %s (%s)", mod_id, guild.id, via)
+        return self._listen_now_run(guild, memory, via)
+
+    async def _listen_now_run(self, guild, memory, via: str) -> dict:
+        try:
+            excluded = set(memory["listen_exclude"])
+            after = discord.utils.utcnow() - timedelta(seconds=LISTEN_INTERVAL_SECONDS)
+            # The counts in _heard start over with every reload, so a manual
+            # run doesn't rely on them: it reads every channel she may listen
+            # in and ranks them by what they had in the window.
+            fetched = []
+            for channel in guild.text_channels:
+                if not listen_channel_ok(channel, guild, excluded):
+                    continue
+                try:
+                    messages = [
+                        m async for m in channel.history(
+                            limit=LISTEN_MESSAGES_BUSIEST, after=after, oldest_first=False
+                        )
+                    ]
+                except Exception:
+                    logger.warning("Chat: could not read channel %s to listen", channel.id, exc_info=True)
+                    continue
+                if messages:
+                    fetched.append((channel, messages))
+            fetched.sort(key=lambda cm: len(cm[1]), reverse=True)
+            # Newest first as fetched: the busiest keeps all it read, the rest
+            # their newest LISTEN_MESSAGES_PER_CHANNEL, as on the automatic way.
+            channels = [
+                (channel, list(reversed(messages[:listen_read_limit(rank)])))
+                for rank, (channel, messages) in enumerate(fetched[:LISTEN_CHANNELS])
+            ]
+            result = await self._listen_run(guild, channels, LISTEN_MANUAL_MIN_LINES)
+        except Exception:
+            logger.exception("Chat: manual listening run failed in guild %s", guild.id)
+            result = {"outcome": "failed", "lines": 0, "channels": 0, "notes": 0}
+        finally:
+            self._listening.discard(guild.id)
+        if result["outcome"] != "ok":
+            logger.info(
+                "Chat: manual listening run in guild %s kept nothing (%s, %d lines)",
+                guild.id, result["outcome"], result["lines"],
+            )
+        self._listen_last[guild.id] = {**result, "at": time.time(), "via": via}
+        return result
 
     def _take_note(self, guild_id: int, user_id: int, about: str, text: str, replaces: int | None = None) -> None:
         """Store a note she wrote at the end of an answer to `user_id`. The
@@ -1689,6 +1870,18 @@ class Chat(commands.Cog):
         """Kurisu only takes notes when someone talks to her."""
         self.mod_set_listen(ctx.guild.id, ctx.author.id, False)
         await self._mod_reply(ctx, "Listening is off: she only takes notes when someone talks to her.")
+
+    @memory_listen.command(name="now", description="Kurisu reads the active public channels now and may take notes.")
+    @commands.guild_only()
+    @has_permissions_or_owner(manage_guild=True)
+    async def memory_listen_now(self, ctx):
+        """Start a listening run now, without waiting for enough messages or
+        the interval (at most one every 15 minutes)."""
+        # A run can take minutes: a slash invocation is deferred privately
+        # (matching _mod_reply) before Discord's 3 s window runs out.
+        async with ctx.typing(ephemeral=True):
+            result = await self.listen_now(ctx.guild, ctx.author.id, via="discord")
+        await self._mod_reply(ctx, listen_now_message(result))
 
     async def _set_listen_channel(self, ctx, channel, excluded: bool) -> None:
         self.mod_set_listen_channel(ctx.guild.id, ctx.author.id, channel.id, excluded)

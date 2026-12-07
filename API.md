@@ -1,10 +1,10 @@
 # Kurisu Web API Specification
 
-Reference for applications consuming the bot's HTTP/JSON API (the `webapi` cog, `cogs/webapi.py`) — read-only except for `POST /api/guilds/{gid}/export`, which starts an on-demand message-export job, and the `/api/guilds/{gid}/memory` endpoints, which manage Kurisu's chat notes, her memory and listening switches, and the channels she listens in. The canonical consumer is the [kurisu-web](https://github.com/Bakasilisk/kurisu-web) dashboard, but any server-side application holding an API key can use it.
+Reference for applications consuming the bot's HTTP/JSON API (the `webapi` cog, `cogs/webapi.py`) — read-only except for `POST /api/guilds/{gid}/export`, which starts an on-demand message-export job, and the `/api/guilds/{gid}/memory` endpoints, which manage Kurisu's chat notes, her memory and listening switches, and the channels she listens in, and start a listening run. The canonical consumer is the [kurisu-web](https://github.com/Bakasilisk/kurisu-web) dashboard, but any server-side application holding an API key can use it.
 
 ## Overview
 
-- **Protocol:** HTTP/1.1, JSON responses (`application/json`), except the CSV download at `GET /api/guilds/{gid}/export/download` which responds `text/csv`. Every endpoint is `GET` except the mutating ones: `POST /api/guilds/{gid}/export`, which starts a background export job, and the memory management under `/api/guilds/{gid}/memory` (`PUT` on `/memory` and `/memory/channels/{cid}`, `POST`, `PATCH`, `DELETE`).
+- **Protocol:** HTTP/1.1, JSON responses (`application/json`), except the CSV download at `GET /api/guilds/{gid}/export/download` which responds `text/csv`. Every endpoint is `GET` except the mutating ones: `POST /api/guilds/{gid}/export`, which starts a background export job, and the memory management under `/api/guilds/{gid}/memory` (`PUT` on `/memory` and `/memory/channels/{cid}`, `POST` on `/memory/notes` and `/memory/listen`, `PATCH`, `DELETE`).
 - **Bind address:** `WEBAPI_HOST`:`WEBAPI_PORT` (defaults `127.0.0.1:8080`). The server binds localhost by default; public exposure is expected to happen via a TLS-terminating reverse proxy (e.g. an `api.` nginx server block).
 - **Availability:** if the `WEBAPI_KEY` environment variable is unset, the server does not start at all. If the bot is running but has recorded no stats yet (`stats.db` missing), endpoints still respond — statistics simply come back as zeros / `null` / empty lists.
 
@@ -27,7 +27,7 @@ Every endpoint carries a documented sensitivity tier, `harmless`, `spicy`, `self
 | `/meta`, `/guilds`, `/overview`, `/growth`, `/top`, `/channels`, `/channels/{cid}`, `/voice`, `/leveling`, `/economy`, `/members/{uid}`, `/members/{uid}/series` | harmless |
 | `/activity`, `/quietest`, `/warnings`, `/security`, `/palantir`, `/verification`, `/moderation`, `/features`, `/export`, `/export/download` | spicy |
 | `/users/{uid}/reminders` | self |
-| `/memory`, `/memory/channels/{cid}`, `/memory/notes`, `/memory/notes/{nid}`, `/guilds/{gid}/llm-usage` | manager |
+| `/memory`, `/memory/channels/{cid}`, `/memory/listen`, `/memory/notes`, `/memory/notes/{nid}`, `/guilds/{gid}/llm-usage` | manager |
 | `/health`, `/llm-usage` | owner |
 
 **`manager` is the one tier the API enforces itself.** These endpoints (and the two export endpoints that take `requested_by`) require the acting user's id and check it live against Discord on every request: the bot owner, or a current member of the guild with Manage Server. A consumer must take that id from its own authenticated session, never from user input. `/llm-usage` (all guilds) is checked the same way against the bot owner alone.
@@ -89,9 +89,13 @@ Errors are JSON objects with a single `error` string:
 | `403` | `{"error": "not permitted"}` | same endpoints: `requested_by` is neither the bot owner nor a current member with Manage Server in this guild (`/llm-usage`: not the bot owner) |
 | `403` | `{"error": "export disabled"}` | export is disabled for this guild via `.feature disable export` |
 | `409` | `{"error": "already running", "job": {…}}` | export start: a job is already running for this guild |
+| `409` | `{"error": "disabled"}` | `POST /memory/listen`: chat is disabled for this guild, the bot has no API key, or memory is off |
+| `409` | `{"error": "off"}` | `POST /memory/listen`: listening is switched off for this guild |
+| `409` | `{"error": "busy"}` | `POST /memory/listen`: a listening run (automatic or manual) is going on in this guild |
+| `409` | `{"error": "early", "retry_after": <int>}` | `POST /memory/listen`: the last run was less than 15 minutes ago; `retry_after` is in seconds |
 | `500` | `{"error": "internal error"}` | unhandled server error (details in the bot log) |
 | `503` | `{"error": "export unavailable"}` | the `export` cog isn't loaded |
-| `503` | `{"error": "chat unavailable"}` | memory endpoints: the `chat` cog isn't loaded |
+| `503` | `{"error": "chat unavailable"}` | memory endpoints: the `chat` cog isn't loaded (`/memory/listen`, `/memory/channels/{cid}`: or predates the endpoint) |
 | `503` | `{"error": "llm unavailable"}` | llm-usage: the LLM helper can't be imported (Anthropic SDK missing) |
 
 Note: requesting stats for a **user** the bot doesn't know is *not* an error — see `/members/{uid}` below.
@@ -792,6 +796,37 @@ Query: `requested_by` (required, see the manager tier), `period` = `week` | `mon
 
 - `400 {"error": "invalid channel id"}` if `{cid}` isn't an integer, `{"error": "invalid excluded"}` if `excluded` is missing or isn't a JSON boolean.
 - `404 {"error": "unknown channel"}` if `{cid}` is in neither part of `channels` — only a channel she could listen in, or one already excluded, can be switched.
+- `503 {"error": "chat unavailable"}` also if the running `chat` cog predates this endpoint.
+
+### POST `/api/guilds/{gid}/memory/listen`
+
+**Tier: manager.** Body `{"requested_by": "<uid>"}`. Starts a listening run now, the same as `/memory listen now` in Discord, and answers `202 {"state": "running"}` at once; the run itself takes up to about 3 minutes, so poll the `GET` below until `state` is `idle`.
+
+Unlike the automatic run (at most every 6 hours, and only after 20 counted messages), a manual run ignores the message count and the interval. It reads every channel she may listen in (`eligible` and not `excluded` in `/memory`'s `channels`), up to 200 messages of the last 6 hours each, keeps the 10 with the most messages (200 from the busiest, the newest 100 from each of the others), and sends a request only if at least 5 usable lines remain. Opted-out members, the character limit and the note rules apply as always. It books the run before reading anything (the next automatic run is 6 hours later at the earliest) and costs as much as an automatic one.
+
+- `409 {"error": "disabled"}`: chat is disabled for the guild, the bot has no API key, or memory is off.
+- `409 {"error": "off"}`: listening is off.
+- `409 {"error": "busy"}`: a run is going on in this guild (automatic, or started from Discord or here).
+- `409 {"error": "early", "retry_after": <int>}`: at most one manual run per guild every 15 minutes, counted from the last run of either kind; `retry_after` is the seconds left.
+- `503 {"error": "chat unavailable"}` also if the running `chat` cog predates this endpoint.
+
+The bot logs `listening run started by mod <requested_by> in guild <gid> (web)` and the outcome — never what was read.
+
+### GET `/api/guilds/{gid}/memory/listen`
+
+**Tier: manager.** Query `requested_by`. The listening state of the guild:
+
+```json
+{
+  "state": "running",
+  "last": {"outcome": "ok", "lines": 312, "channels": 4, "notes": 1, "at": "2026-12-07T19:12:03.512000+00:00", "via": "web"},
+  "retry_after": 840
+}
+```
+
+- `state`: `running` while a run (automatic or manual) is going on in the guild, else `idle`. It is `running` from the moment the `POST` above has answered `202`.
+- `last`: the last run that got past its checks, or `null` (none since the bot or the `chat` cog started; in memory only). `outcome` is `ok` (the request went through; `notes` is how many it kept, possibly 0), `quiet` (fewer usable lines than needed: 5 for a manual run, 20 for an automatic one; nothing was sent), `failed` (the request didn't go through; nothing was kept), or `off` / `disabled` (a mod switched listening or memory off while it ran). `lines` is the number of usable lines in the transcript and `channels` how many channels they came from (both as far as the run got). `at` is when it ended (ISO 8601, UTC). `via` is `discord` or `web` for a run a mod started, `auto` for the automatic one.
+- `retry_after`: seconds until the 15-minute cooldown allows a manual run, `0` if it does now (the other refusals of the `POST` aren't reflected here).
 - `503 {"error": "chat unavailable"}` also if the running `chat` cog predates this endpoint.
 
 ### POST `/api/guilds/{gid}/memory/notes`

@@ -534,6 +534,16 @@ roughly 20 to 30 cents on a busy server. Two things are on trial since 2026-12-0
 active channel instead of the two busiest, and `claude-fable-5-2` every 6 hours instead of
 `claude-opus-5-5` every 3.
 
+A mod can also start a run at once with `memory listen now` (or the "Listen now" button in
+kurisu-web) instead of waiting for 20 messages and the 6 hours. Because the message count starts
+over whenever the bot restarts, such a run doesn't use it: it reads every public channel she may
+listen in, keeps the 10 with the most messages in the last 6 hours (200 from the busiest, 100 from
+each of the others) and needs only 5 usable lines; with fewer nothing is sent. Everything else
+applies as above: memory and listening must be on, excluded channels and opted-out members stay
+out, the same character limit. A manual run counts as a regular one (the next automatic run comes
+6 hours later at the earliest), costs the same (very roughly 20 to 30 cents on a busy server), and
+there is at most one per server every 15 minutes, and none while a run is going on.
+
 When a conversation starts she is given every note about the server and about the members
 taking part (the asker, the authors in the channel context, and anyone who replies later) and
 decides herself which ones matter. She uses them in her public answers; she is told not to
@@ -552,6 +562,7 @@ recite them on request. Mods (Manage Server, bot owner) manage the notes:
 | `memory listen` | Whether she listens in public channels, and which ones are excluded |
 | `memory listen off` / `memory listen on` | She only takes notes when someone talks to her / she also listens (the default) |
 | `memory listen exclude <channel>` / `memory listen include <channel>` | Keep her from listening in one channel / undo that |
+| `memory listen now` | She reads the active public channels now and may take notes (at most once every 15 minutes, needs at least 5 lines; costs as much as a regular run). Private on `/` |
 
 Every member can look at and delete what she has noted about them:
 
@@ -575,8 +586,8 @@ after the member leaves.
 
 Mods can do all of this in the web dashboard too (kurisu-web, "Memory" tab): the web API lets
 members with Manage Server and the bot owner list, add, edit and delete notes and switch the
-memory and the listening on or off, and exclude single channels from listening (or include them
-again, also one that was deleted since). The bot checks that right in Discord on every such request.
+memory and the listening on or off, exclude single channels from listening (or include them
+again, also one that was deleted since), and start a listening run at once. The bot checks that right in Discord on every such request.
 
 **Web search.** When a question needs current facts (weather, news, prices, …), she may search
 the web for it — normally once per question, and she decides herself whether it is needed. The
