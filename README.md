@@ -772,7 +772,8 @@ unloaded across restarts, and `management` itself can't be unloaded.
 
 ### Web API
 
-An HTTP/JSON API (`cogs/webapi.py`), read-only except `POST .../export`, for a separate web
+An HTTP/JSON API (`cogs/webapi.py`), read-only except `POST .../export` and the memory
+endpoints (notes, switches, listening), for a separate web
 frontend — mirrors the `stats` cog's queries as JSON instead of Discord embeds, plus
 name/avatar resolution from the bot's live cache. Infra: it appears in `.feature`, but toggling
 it there has no effect. Full request/response reference in [API.md](API.md).
@@ -807,6 +808,13 @@ frontend on the same host calls it over localhost.
 | `POST /api/guilds/{id}/export` | Start an export job for this guild (mod-only, live-checked) |
 | `GET /api/guilds/{id}/export` | Current/last export job status for this guild |
 | `GET /api/guilds/{id}/export/download` | Download the finished export's CSV |
+| `GET` / `PUT /api/guilds/{id}/memory` | Kurisu's notes, the memory and listening switches and the channels she may listen in / flip a switch — manager-tier |
+| `POST` / `DELETE /api/guilds/{id}/memory/notes`, `PATCH` / `DELETE .../notes/{nid}` | Add a note, delete a member's or all notes, edit or delete one — manager-tier |
+| `PUT /api/guilds/{id}/memory/channels/{cid}` | Exclude a channel from listening, or include it again — manager-tier |
+| `POST` / `GET /api/guilds/{id}/memory/listen` | Start a listening run now / whether one is running and how the last one went — manager-tier |
+| `GET /api/guilds/{id}/memory/listen/report` | Listening runs, notes kept and estimated cost over the last `days` (1–30) — manager-tier |
+| `GET /api/guilds/{id}/llm-usage` | Tokens and estimated cost of the Claude-backed features per day, feature and model (`period`) — manager-tier |
+| `GET /api/llm-usage` | The same across all servers, with a per-server breakdown — bot owner only |
 
 Member profiles (`/members/{uid}`) also include the member's economy payday streak alongside
 balance/rank.
@@ -816,7 +824,9 @@ just reminders) is scoped to one specific user, not readable by other members or
 `{uid}` must come from the calling consumer's own authenticated session, never user input. A
 fourth tier, `owner`, covers bot-wide runtime state (currently just `/api/health`): not
 guild-scoped, and only for the bot owner. Like `self`, it is enforced by the consumer, not the
-bot. Full tier semantics are in [API.md](API.md).
+bot. The `manager` tier (memory and usage) is the one the bot enforces itself: every call
+carries the acting user's id as `requested_by`, and the bot checks live that this user is the
+bot owner or has Manage Server in the guild. Full tier semantics are in [API.md](API.md).
 
 ### Logging & data files
 
@@ -837,7 +847,7 @@ manual setup needed:
 | `cerberus.json` | Cerberus config, including active lockdown state |
 | `palantir.json`, `palantir_messages.json` | Palantir config, message cache |
 | `management.json` | Unloaded extensions, per-guild feature toggles |
-| `chat_memory.json` | Kurisu's chat notes about each server and its members |
+| `chat_memory.json` | Kurisu's chat notes about each server and its members, the memory and listening settings (excluded channels, opt-outs) and a log of her listening runs (numbers only, the last 200 per server) |
 | `llm_usage.json` | Rate-limit state of the Claude-backed features (summary, explain, reminders, wrapped, catchup, chat) |
 | `llm_stats.json` | Daily token totals of the Claude-backed features per server, feature and model, kept 400 days; numbers only, shown as estimated cost in the web dashboard |
 | `reminders.json` | Pending reminders |
