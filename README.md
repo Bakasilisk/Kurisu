@@ -516,8 +516,8 @@ per 24 hours are taken from one member's messages. There is no limit on how many
 kept and nothing is deleted automatically.
 
 **Listening.** Where memory is on she also listens on her own, unless a mod turns that off:
-at most once every 3 hours per server, and only if at least 20 messages were written in
-eligible channels since the last run (and enough of them fall into the last 3 hours), she reads
+at most once every 6 hours per server, and only if at least 20 messages were written in
+eligible channels since the last run (and enough of them fall into the last 6 hours), she reads
 the newest messages (up to 100 each, text only, a member's repeated identical messages only once) of the public channels that were active, busiest
 first, up to 10 channels and about 60,000 characters in all, and may keep up to 2 notes from them, under the same rules and the same daily
 limit per member as above. "Public" means a text channel `@everyone` can see and read; she never
@@ -529,9 +529,10 @@ anything is sent. What she read is not stored; an overheard note records the cha
 message it came from. A note about a member is filed under the author of the message it cites,
 and only if it quotes that message; what the note then says is the model's wording, so a member
 could still try to talk her into noting nonsense about whoever wrote a nearby line — the same
-caveat as above, and a reason for mods to look at overheard notes now and then. The runs show up as `Chat/listen` in the usage statistics; one costs up
-to about 10 cents on a busy server (reading every active channel instead of the two busiest is on
-trial since 2026-12-07).
+caveat as above, and a reason for mods to look at overheard notes now and then. The runs show up as `Chat/listen` in the usage statistics; one costs very
+roughly 20 to 30 cents on a busy server. Two things are on trial since 2026-12-07: reading every
+active channel instead of the two busiest, and `claude-fable-5-2` every 6 hours instead of
+`claude-opus-5-5` every 3.
 
 When a conversation starts she is given every note about the server and about the members
 taking part (the asker, the authors in the channel context, and anyone who replies later) and

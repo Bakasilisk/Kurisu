@@ -91,11 +91,11 @@ OWN_SOURCES = ("auto", "listen")
 # Listening: at most one run per guild in this interval, and only if at least
 # LISTEN_MIN_MESSAGES were written since the last one. A run reads the newest
 # messages of the active public channels and may keep LISTEN_MAX_NOTES.
-LISTEN_INTERVAL_SECONDS = 3 * 60 * 60
+LISTEN_INTERVAL_SECONDS = 6 * 60 * 60
 LISTEN_TICK_MINUTES = 30
 LISTEN_MIN_MESSAGES = 20
 # On trial since 2026-12-07: every active public channel instead of the two
-# busiest, for up to about 10 cents a run (accepted by the owner as a test).
+# busiest (accepted by the owner as a test).
 # LISTEN_CHANNELS only bounds the history requests; what bounds the cost is
 # LISTEN_TRANSCRIPT_CHARS (roughly 15-20k input tokens on LISTEN_MODEL).
 LISTEN_CHANNELS = 10
@@ -103,10 +103,17 @@ LISTEN_MESSAGES_PER_CHANNEL = 100
 LISTEN_TRANSCRIPT_CHARS = 60_000
 LISTEN_MAX_NOTES = 2
 LISTEN_QUOTE_MIN_CHARS = 8  # a note must quote this much of the line it cites
-LISTEN_MODEL = llm.MODEL_SMART
-LISTEN_EFFORT = "low"
-LISTEN_MAX_TOKENS = 1500
-LISTEN_TIMEOUT_SECONDS = 90
+# On trial since 2026-12-07 (owner's choice): Fable every 6 hours instead of
+# llm.MODEL_SMART every 3, for its judgement of what is worth keeping. It
+# costs twice as much per token and always thinks; the thinking shares
+# LISTEN_MAX_TOKENS with the answer. "medium" because that weighing is what
+# the model was chosen for; "low" is the first lever if a run costs too much
+# (very roughly 20-30 cents on a busy server). To go back: MODEL_SMART, "low",
+# 3 hours, 1500 tokens, 90 seconds.
+LISTEN_MODEL = llm.MODEL_BEST
+LISTEN_EFFORT = "medium"
+LISTEN_MAX_TOKENS = 8000
+LISTEN_TIMEOUT_SECONDS = 180
 # She gets every note about the server and about the members taking part and
 # picks what matters herself. This only keeps a request inside the context
 # window: past it the newest notes go along and the log says so.
