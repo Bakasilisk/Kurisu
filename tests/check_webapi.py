@@ -70,7 +70,9 @@ async def main():
               ("DELETE", f"{G}/memory/notes/1", None), ("DELETE", f"{G}/memory/notes?all=confirm", None),
               ("GET", f"{G}/llm-usage", None),
               ("PUT", f"{G}/memory/channels/80", {"excluded": True}), ("POST", f"{G}/memory/listen", {}),
-              ("GET", f"{G}/memory/listen", None), ("GET", f"{G}/memory/listen/report", None)]
+              ("GET", f"{G}/memory/listen", None), ("GET", f"{G}/memory/listen/report", None),
+              ("GET", f"{G}/memory/tidy", None), ("POST", f"{G}/memory/tidy", {}), ("POST", f"{G}/memory/tidy/abc", {"action": "dismiss"}),
+              ("POST", f"{G}/memory/tidy/abc", {"action": "nope"})]
     for method, path, body in routes:
         sep = "&" if "?" in path else "?"
         def variant(uid):
@@ -89,7 +91,7 @@ async def main():
             ok(st == 403, f"{method} {path} query cannot override body: {st}")
             st, _ = await call(method, path + f"?requested_by={MOD}", dict(body))
             ok(st == 400, f"{method} {path} query ignored on body route: {st}")
-    ok(c._memory.get("500", {}).get("notes", []) == [] and c._memory.get("500", {}).get("enabled", True) is True and c._memory.get("500", {}).get("listen_exclude", []) == [] and c._memory.get("500", {}).get("listen_runs", []) == [] and c._listening == set(), "nothing changed by refused calls")
+    ok(c._memory.get("500", {}).get("notes", []) == [] and c._memory.get("500", {}).get("enabled", True) is True and c._memory.get("500", {}).get("listen_exclude", []) == [] and c._memory.get("500", {}).get("listen_runs", []) == [] and c._listening == set() and c._tidying == set() and c._memory.get("500", {}).get("tidy") is None and c._memory.get("500", {}).get("tidy_dismissed", []) == [] and not api._tidy_tasks, "nothing changed by refused calls")
     # owner without membership rights passes
     ok((await call("GET", f"{G}/memory?requested_by={OWNER}"))[0] == 200, "owner allowed")
     ok((await call("GET", f"/api/guilds/600/memory?requested_by={OWNER}"))[0] == 200, "owner allowed in guild they are not in")
@@ -245,8 +247,69 @@ async def main():
     await call("DELETE", f"{G}/memory/notes/{last['note_ids'][0]}{MQ}")
     st, d = await call("GET", f"{G}/memory/listen/report{MQ}&days=99"); ok(d["days"] == 30 and d["totals"]["notes_deleted"] == 1 and d["totals"]["notes_kept"] == 0 and d["totals"]["cost_per_kept_note"] is None, "report: days clamped, a deleted note counted as such")
     ok((await call("GET", f"{G}/memory/listen/report{MQ}&days=x"))[1]["days"] == 7 and (await call("GET", f"{G}/memory/listen/report{MQ}&days=0"))[1]["days"] == 1, "report: unusable days")
+    # --- tidying up
+    mem["notes"] = []; mem["tidy"] = None; mem["tidy_dismissed"] = []
+    llm.configured = lambda: False
+    st, d = await call("GET", f"{G}/memory/tidy{MQ}")
+    ok(st == 200 and d == {"state": "idle", "available": False, "model": llm.MODEL_BEST, "effort": "medium", "reviewed_at": None, "outcome": None, "reviewed_notes": None, "retry_after": 0, "suggestions": []}, f"tidy status before anything {d}")
+    st, d = await call("POST", f"{G}/memory/tidy", {"requested_by": MOD}); ok(st == 409 and d == {"error": "unavailable"}, f"tidy start without an API key {d}")
+    llm.configured = lambda: True
+    st, d = await call("POST", f"{G}/memory/tidy", {"requested_by": MOD}); ok(st == 409 and d == {"error": "empty"}, f"tidy start without notes {d}")
+    BIG = 123456789012345678  # beyond 2^53
+    mem["notes"] = [{"id": 50, "text": "Favourite is Kronii.", "about": BIG, "by": BIG, "source": "auto", "ts": 100.0},
+                    {"id": 51, "text": "Favourite VTuber is Ina.", "about": BIG, "by": BIG, "source": "listen", "channel": 80, "ts": 200.0},
+                    {"id": 52, "text": "Likes tea.", "about": PLEB, "by": PLEB, "source": "auto", "ts": 300.0},
+                    {"id": 53, "text": "likes TEA!", "about": PLEB, "by": MOD, "source": "mod", "ts": 250.0},
+                    {"id": 54, "text": "Server thing.", "about": None, "by": MOD, "source": "mod", "ts": 400.0}]
+    mem["next_id"] = 55
+    tidy_gate = asyncio.Event(); tidy_asked = []
+    async def tidy_ask(**kw):
+        tidy_asked.append(kw); await tidy_gate.wait()
+        return NS(suggestions=[NS(action="rewrite", notes=[50, 51], text="Favourite VTuber is Ina (used to be Kronii).", reason="Newer wins."),
+                               NS(action="delete", notes=[54], text="", reason="Trivial.")])
+    llm.ask = tidy_ask
+    st, d = await call("POST", f"{G}/memory/tidy", {"requested_by": MOD}); ok(st == 202 and d == {"state": "running"} and len(api._tidy_tasks) == 1, f"tidy start {st} {d}")
+    st, d = await call("GET", f"{G}/memory/tidy{MQ}"); ok(d["state"] == "running" and d["outcome"] is None, "tidy status while it runs")
+    st, d = await call("POST", f"{G}/memory/tidy", {"requested_by": OWNER}); ok(st == 409 and d == {"error": "busy"}, "second tidy start while running")
+    tidy_gate.set()
+    for _ in range(200):
+        if not api._tidy_tasks: break
+        await asyncio.sleep(0.01)
+    st, d = await call("GET", f"{G}/memory/tidy{MQ}")
+    ok(st == 200 and len(tidy_asked) == 1 and d["state"] == "idle" and d["available"] is True and d["outcome"] == "ok" and d["reviewed_notes"] == 5 and d["reviewed_at"].endswith("+00:00") and 3590 <= d["retry_after"] <= 3600 and not api._tidy_tasks, f"tidy status after the review {d}")
+    sug = d["suggestions"]
+    ok([(x["source"], x["kind"]) for x in sug] == [("rule", "delete"), ("review", "rewrite"), ("review", "delete")], f"rules first {sug}")
+    dup, rw, dl = sug
+    ok(dup == {"key": dup["key"], "kind": "delete", "source": "rule", "rule": "duplicate", "about": "3", "notes": [{"id": 52, "text": "Likes tea.", "source": "auto"}],
+               "keep": {"id": 53, "text": "likes TEA!", "source": "mod"}, "text": None, "reason": None} and len(dup["key"]) == 16, f"duplicate rule JSON {dup}")
+    ok(rw == {"key": rw["key"], "kind": "rewrite", "source": "review", "rule": None, "about": str(BIG),
+              "notes": [{"id": 50, "text": "Favourite is Kronii.", "source": "auto"}, {"id": 51, "text": "Favourite VTuber is Ina.", "source": "listen"}],
+              "keep": None, "text": "Favourite VTuber is Ina (used to be Kronii).", "reason": "Newer wins."}, f"review rewrite JSON, user id as a string {rw}")
+    ok(dl["about"] is None and dl["text"] is None and dl["reason"] == "Trivial.", "review delete JSON, about the server")
+    st, d = await call("POST", f"{G}/memory/tidy", {"requested_by": MOD}); ok(st == 409 and d["error"] == "early" and 3590 <= d["retry_after"] <= 3600, f"tidy start within the cooldown {d}")
+    T = f"{G}/memory/tidy"
+    for bad in ({}, {"action": "nope"}, {"action": None}, {"action": ["apply"]}):
+        st, d = await call("POST", f"{T}/{dup['key']}", {"requested_by": MOD, **bad}); ok(st == 400 and d == {"error": "bad action"}, f"bad action {bad}: {st}")
+    st, _ = await call("POST", f"{T}/{dup['key']}", {"requested_by": PLEB, "action": "nope"}); ok(st == 403, "rights are checked before the action")
+    st, _ = await call("POST", f"{T}/{dup['key']}", {"requested_by": PLEB, "action": "apply"}); ok(st == 403 and len(mem["notes"]) == 5, "a non-manager can't apply")
+    for action in ("apply", "dismiss"):
+        st, d = await call("POST", f"{T}/{'0' * 16}", {"requested_by": MOD, "action": action}); ok(st == 404 and d == {"error": "unknown suggestion"}, f"{action} an unknown key: {st}")
+    st, d = await call("POST", f"{T}/{dup['key']}", {"requested_by": MOD, "action": "dismiss"}); ok(st == 200 and d == {"ok": True, "action": "dismiss"} and mem["tidy_dismissed"] == [dup["key"]], f"dismiss {d}")
+    st, d = await call("GET", f"{G}/memory/tidy{MQ}"); ok([x["key"] for x in d["suggestions"]] == [rw["key"], dl["key"]], "a dismissed suggestion is no longer listed")
+    await call("PATCH", f"{G}/memory/notes/54", {"requested_by": MOD, "text": "Server thing, edited."})
+    st, d = await call("POST", f"{T}/{dl['key']}", {"requested_by": MOD, "action": "apply"}); ok(st == 409 and d == {"error": "stale"} and any(x["id"] == 54 for x in mem["notes"]), f"a note changed since: stale {st} {d}")
+    st, d = await call("GET", f"{G}/memory/tidy{MQ}"); ok([x["key"] for x in d["suggestions"]] == [rw["key"]], "a stale suggestion is no longer listed")
+    st, d = await call("POST", f"{T}/{rw['key']}", {"requested_by": MOD, "action": "apply"})
+    ok(st == 200 and d["ok"] is True and d["action"] == "apply" and d["deleted"] == [51] and d["note"]["id"] == 50 and d["note"]["text"] == "Favourite VTuber is Ina (used to be Kronii)." and d["note"]["source"] == "auto" and d["note"]["about"]["id"] == str(BIG) and d["note"]["ts"].endswith("+00:00"), f"apply a rewrite {d}")
+    ok([x["id"] for x in mem["notes"] if x["about"] == BIG] == [50], "applied: one note left")
+    st, d = await call("POST", f"{T}/{rw['key']}", {"requested_by": MOD, "action": "apply"}); ok(st == 409 and d == {"error": "stale"}, "applying twice: stale")
+    mem["notes"].append({"id": 55, "text": "Likes tea", "about": PLEB, "by": PLEB, "source": "auto", "ts": 500.0})
+    st, d = await call("GET", f"{G}/memory/tidy{MQ}"); dup2 = d["suggestions"][0]
+    st, d = await call("POST", f"{T}/{dup2['key']}", {"requested_by": MOD, "action": "apply"})
+    ok(st == 200 and d == {"ok": True, "action": "apply", "deleted": [52, 55], "note": None} and [x["id"] for x in mem["notes"] if x["about"] == PLEB] == [53], f"apply a duplicate rule: a deletion, note null {d}")
     # a Chat cog loaded before these existed
-    for name, method, path, body in (("listen_now", "POST", "/memory/listen", {"requested_by": MOD}), ("listen_state", "GET", f"/memory/listen{MQ}", None), ("listen_report", "GET", f"/memory/listen/report{MQ}", None), ("listen_channels", "PUT", "/memory/channels/80", {"requested_by": MOD, "excluded": True})):
+    for name, method, path, body in (("tidy_state", "GET", f"/memory/tidy{MQ}", None), ("tidy_review", "POST", "/memory/tidy", {"requested_by": MOD}), ("tidy_apply", "POST", "/memory/tidy/abc", {"requested_by": MOD, "action": "apply"}), ("tidy_dismiss", "POST", "/memory/tidy/abc", {"requested_by": MOD, "action": "dismiss"}),
+                                     ("listen_now", "POST", "/memory/listen", {"requested_by": MOD}), ("listen_state", "GET", f"/memory/listen{MQ}", None), ("listen_report", "GET", f"/memory/listen/report{MQ}", None), ("listen_channels", "PUT", "/memory/channels/80", {"requested_by": MOD, "excluded": True})):
         setattr(c, name, None)
         st, d = await call(method, G + path, body); ok(st == 503 and d == {"error": "chat unavailable"}, f"older cog without {name}: {st}")
         delattr(c, name)

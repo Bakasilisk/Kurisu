@@ -149,6 +149,8 @@ class WebAPI(commands.Cog):
         # collector can't drop a running task; they belong to the Chat cog
         # and are never cancelled here.
         self._listen_tasks: set[asyncio.Task] = set()
+        # Reviews of the notes started over the web, held for the same reason.
+        self._tidy_tasks: set[asyncio.Task] = set()
 
         self.app = web.Application(middlewares=[self._auth_middleware])
         r = self.app.router
@@ -189,6 +191,9 @@ class WebAPI(commands.Cog):
         r.add_post("/api/guilds/{gid}/memory/listen", self._handle_listen_start)
         r.add_get("/api/guilds/{gid}/memory/listen", self._handle_listen_status)
         r.add_get("/api/guilds/{gid}/memory/listen/report", self._handle_listen_report)
+        r.add_get("/api/guilds/{gid}/memory/tidy", self._handle_tidy_status)
+        r.add_post("/api/guilds/{gid}/memory/tidy", self._handle_tidy_start)
+        r.add_post("/api/guilds/{gid}/memory/tidy/{key}", self._handle_tidy_action)
 
     # --- Lifecycle ------------------------------------------------------
 
@@ -1281,7 +1286,9 @@ class WebAPI(commands.Cog):
     # change goes through the Chat cog's mod_* methods (the /memory commands
     # use the same ones), which log who changed which note - never its text.
     # The listening run (POST memory/listen) goes through Chat.listen_now,
-    # which `/memory listen now` uses too.
+    # which `/memory listen now` uses too. Tidying up (GET/POST memory/tidy,
+    # POST memory/tidy/{key}) goes through Chat.tidy_state, tidy_review,
+    # tidy_apply and tidy_dismiss, which log ids and counts only.
 
     async def _handle_memory(self, request: web.Request):
         guild, _, err = await self._manager_or_error(request)
@@ -1462,6 +1469,112 @@ class WebAPI(commands.Cog):
         report = listen_report(guild, self._report_days_param(request))
         runs = [{**run, "at": self._iso_or_none(run["at"])} for run in report["runs"]]
         return web.json_response({**report, "runs": runs})
+
+    @staticmethod
+    def _tidy_note_json(note: dict) -> dict:
+        return {"id": note["id"], "text": note["text"], "source": note["source"]}
+
+    def _suggestion_json(self, suggestion: dict) -> dict:
+        # `about` as a string: snowflakes exceed 2^53.
+        about = suggestion["about"]
+        keep = suggestion["keep"]
+        return {
+            "key": suggestion["key"],
+            "kind": suggestion["kind"],
+            "source": suggestion["source"],
+            "rule": suggestion["rule"],
+            "about": str(about) if about is not None else None,
+            "notes": [self._tidy_note_json(n) for n in suggestion["notes"]],
+            "keep": self._tidy_note_json(keep) if keep is not None else None,
+            "text": suggestion["text"],
+            "reason": suggestion["reason"],
+        }
+
+    async def _handle_tidy_status(self, request: web.Request):
+        guild, _, err = await self._manager_or_error(request)
+        if err:
+            return err
+        cog, err = self._chat_cog()
+        if err:
+            return err
+        tidy_state = getattr(cog, "tidy_state", None)
+        if tidy_state is None:
+            # A Chat cog loaded before tidying up existed.
+            return web.json_response({"error": "chat unavailable"}, status=503)
+        state = tidy_state(guild)
+        return web.json_response({
+            "state": state["state"],
+            "available": state["available"],
+            "model": state["model"],
+            "effort": state["effort"],
+            "reviewed_at": self._iso_or_none(state["reviewed_at"]) if state["reviewed_at"] is not None else None,
+            "outcome": state["outcome"],
+            "reviewed_notes": state["reviewed_notes"],
+            "retry_after": state["retry_after"],
+            "suggestions": [self._suggestion_json(s) for s in state["suggestions"]],
+        })
+
+    async def _handle_tidy_start(self, request: web.Request):
+        """Start a review of the notes. It can take minutes, so it runs as a
+        task and the GET above is polled, like the listening run."""
+        body, err = await self._json_body(request)
+        if err:
+            return err
+        guild, uid, err = await self._manager_or_error(request, body)
+        if err:
+            return err
+        cog, err = self._chat_cog()
+        if err:
+            return err
+        if getattr(cog, "tidy_review", None) is None or getattr(cog, "tidy_blocked", None) is None:
+            return web.json_response({"error": "chat unavailable"}, status=503)
+        # Checked here so a refusal comes back at once; tidy_review checks
+        # again, with nothing awaited in between.
+        blocked = cog.tidy_blocked(guild)
+        if blocked is not None:
+            return web.json_response(blocked, status=409)
+        # tidy_review marks the guild busy when called, so the state is
+        # "running" before this answer goes out.
+        task = asyncio.create_task(cog.tidy_review(guild, uid, via="web"))
+        self._tidy_tasks.add(task)
+        task.add_done_callback(self._tidy_tasks.discard)
+        return web.json_response({"state": "running"}, status=202)
+
+    async def _handle_tidy_action(self, request: web.Request):
+        """Apply or dismiss one suggestion. A key that is no current
+        suggestion is 404 for both; only applying tells a stored review
+        suggestion whose notes changed since apart (409 "stale")."""
+        body, err = await self._json_body(request)
+        if err:
+            return err
+        guild, uid, err = await self._manager_or_error(request, body)
+        if err:
+            return err
+        cog, err = self._chat_cog()
+        if err:
+            return err
+        if getattr(cog, "tidy_apply", None) is None or getattr(cog, "tidy_dismiss", None) is None:
+            return web.json_response({"error": "chat unavailable"}, status=503)
+        action = body.get("action")
+        if action not in ("apply", "dismiss"):
+            return web.json_response({"error": "bad action"}, status=400)
+        key = request.match_info["key"]
+        if action == "dismiss":
+            if not cog.tidy_dismiss(guild, uid, key, via="web"):
+                return web.json_response({"error": "unknown suggestion"}, status=404)
+            return web.json_response({"ok": True, "action": "dismiss"})
+        result, why = cog.tidy_apply(guild, uid, key, via="web")
+        if result is None:
+            if why == "stale":
+                return web.json_response({"error": "stale"}, status=409)
+            return web.json_response({"error": "unknown suggestion"}, status=404)
+        note = result["note"]
+        return web.json_response({
+            "ok": True,
+            "action": "apply",
+            "deleted": list(result["deleted"]),
+            "note": self._note_json(guild, note) if note is not None else None,
+        })
 
     async def _handle_note_add(self, request: web.Request):
         body, err = await self._json_body(request)

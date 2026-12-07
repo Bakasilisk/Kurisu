@@ -231,7 +231,27 @@ async def main():
 
     # failures
     result = llm.LLMUnavailable("timeout"); runs0 = len(mem["listen_runs"])
-    ok(await c._listen_once(guild, NOW + 40 * 3600) == "failed" and mem["listen_at"] == NOW + 40 * 3600 and mem["listen_runs"][-1]["outcome"] == "failed" and len(mem["listen_runs"]) == runs0 + 1 and c._listening == set(), "failed call is booked and logged, not retried at once")
+    T = NOW + 40 * 3600; RETRY = chat.LISTEN_RETRY_SECONDS; EVERY = chat.LISTEN_INTERVAL_SECONDS
+    ok(await c._listen_once(guild, T) == "failed" and mem["listen_runs"][-1]["outcome"] == "failed" and len(mem["listen_runs"]) == runs0 + 1 and c._listening == set(), "failed call is booked and logged")
+    ok(RETRY == 30 * 60 and chat.LISTEN_RETRY_MARGIN_SECONDS == 60 and mem["listen_at"] == T - EVERY + RETRY - 60 and mem["listen_retry"] == T and "reason" not in mem["listen_runs"][-1], "a timeout makes the guild due again in 30 minutes (less a minute), once")
+    n0 = len(sent); ok(await c._listen_once(guild, T + RETRY - 120) == "early" and len(sent) == n0 and mem["listen_retry"] == T, "not yet due two minutes before the retry time")
+    ok(await c._listen_once(guild, T + RETRY - 30) == "failed" and len(sent) == n0 + 1, "due half a minute before it, so a tick that comes a little early doesn't push it back a whole tick")
+    ok(mem["listen_at"] == T + RETRY - 30 and mem["listen_retry"] == 0, "the retry failing too waits a whole interval")
+    for i, reason in enumerate(("service", "rate_limited")):
+        result = llm.LLMUnavailable(reason); mem["listen_retry"] = 0; due(); at = T + 10 * 3600 + i
+        ok(await c._listen_once(guild, at) == "failed" and mem["listen_retry"] == at, f"{reason} is retried")
+    for i, reason in enumerate(("refusal", "empty", "auth", "not_configured")):
+        result = llm.LLMUnavailable(reason); mem["listen_retry"] = 0; due(); at = T + 20 * 3600 + i
+        ok(await c._listen_once(guild, at) == "failed" and mem["listen_retry"] == 0 and mem["listen_at"] == at, f"{reason} is not retried")
+    result = llm.LLMUnavailable("timeout"); mem["listen_retry"] = 0; due()
+    await c._listen_once(guild, T + 30 * 3600); result = R()
+    ok(mem["listen_retry"] == T + 30 * 3600 and await c._listen_once(guild, T + 30 * 3600 + RETRY) == "ok" and mem["listen_retry"] == 0 and mem["listen_at"] == T + 30 * 3600 + RETRY, "a retry that works clears the mark")
+    result = llm.LLMUnavailable("timeout")
+    await c._listen_once(guild, T + 39 * 3600); kept = busy.messages; busy.messages = []
+    ok(await c._listen_once(guild, T + 39 * 3600 + RETRY) == "quiet" and mem["listen_retry"] == T + 39 * 3600, "a quiet retry tick books nothing")
+    busy.messages = kept; result = R()
+    ok(await c._listen_once(guild, T + 39 * 3600 + 7 * 3600) == "ok" and mem["listen_retry"] == 0, "a mark older than an interval no longer counts as a retry")
+    mem["listen_retry"] = 0; due()
     async def crash(**kw): raise RuntimeError("unexpected")
     llm.ask = crash
     ok(await c._listen_once(guild, NOW + 50 * 3600) == "failed" and mem["listen_runs"][-1]["outcome"] == "failed" and mem["listen_runs"][-1]["lines"] == 27 and c._listening == set(), "an unexpected error is a failed run too, and the guild is free again")
@@ -273,6 +293,15 @@ async def main():
 
     # --- manual runs
     real_time = time.time
+    # a failed automatic run with a retry planned still counts for the manual cooldown
+    result = llm.LLMUnavailable("timeout"); mem["listen_retry"] = 0; due(); t_fail = real_time()
+    ok(await c._listen_once(guild, t_fail) == "failed" and mem["listen_retry"] == t_fail and mem["listen_at"] < t_fail - 3600, "(setup: a failed automatic run moved listen_at back for its retry)")
+    b = c.listen_now_blocked(guild)
+    ok(b is not None and b["error"] == "early" and 890 <= b["retry_after"] <= 900 and c.listen_state(1)["retry_after"] == b["retry_after"], f"the manual cooldown counts from the failed run, not from the moved listen_at {b}")
+    mem["listen_retry"] = t_fail - chat.LISTEN_MANUAL_COOLDOWN_SECONDS - 5
+    ok(c.listen_now_blocked(guild) is None, "... and is over 15 minutes after it")
+    result = R(); pending = c.listen_now(guild, 2, via="discord"); cleared = mem["listen_retry"] == 0; await pending
+    ok(cleared and mem["listen_retry"] == 0 and mem["listen_at"] >= t_fail and json.load(open(chat.MEMORY_FILE))["1"]["listen_retry"] == 0, "a manual run replaces the pending retry, saved with its booking")
     def cooled(): mem["listen_at"] = real_time() - chat.LISTEN_MANUAL_COOLDOWN_SECONDS - 5
     mem["optout"] = []; busy.messages = [msg(i, 5, f"manual line {i}") for i in range(1, 7)]; side.messages = []; third.messages = []
     result = NS(notes=[NS(line=1, about="member", text="Runs things by hand.", quote="manual line 1")])

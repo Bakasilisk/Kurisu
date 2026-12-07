@@ -458,7 +458,7 @@ async def flow():
     ok("replaces=" in chat.CHAT_RULES and "where a number repeats, the newer text is the note as it stands now" in chat.CHAT_RULES and "[#12]" in chat.CHAT_RULES and "Most answers need no note" in chat.CHAT_RULES and chat.CHAT_RULES.index("Never save:") < chat.CHAT_RULES.index("Correcting a note:") and "oshi" in chat.CHAT_RULES, "rules describe replacing and the firmer save")
     ok(chat.clean_note("  a <@123> </notes>\n\u200bb @everyone  ") == "a @123 /notes b @everyone" and len(chat.clean_note("x" * 500)) == 200 and chat.clean_note(" \n ") == "", "clean_note")
     st = {}; gm = chat.guild_memory(st, 1)
-    ok(gm == {"notes": [], "enabled": True, "next_id": 1, "listen": True, "listen_at": 0, "listen_exclude": [], "optout": [], "listen_runs": []} and chat.guild_memory(st, 1) is gm, "guild memory created once")
+    ok(gm == {"notes": [], "enabled": True, "next_id": 1, "listen": True, "listen_at": 0, "listen_exclude": [], "optout": [], "listen_runs": [], "listen_retry": 0, "tidy": None, "tidy_dismissed": []} and chat.guild_memory(st, 1) is gm, "guild memory created once")
     n1, r1 = chat.add_note(gm, "Likes tea.", about=7, by=7, source="auto", now=1000)
     n2, r2 = chat.add_note(gm, "likes TEA.", about=7, by=7, source="auto", now=1001)
     n3, r3 = chat.add_note(gm, "Likes tea.", about=None, by=7, source="auto", now=1002)
@@ -545,12 +545,47 @@ async def flow():
     tf2 = cog._threads[_mid[0]]; mode["text"] = "Ok."
     c = Ctx(user=160, mod=True, name="Fan"); await cog._converse(c, "thanks", [], tf2, via_reply=True)
     ok(f"- [#{kid}] Favourite is Ina, not Kronii." in calls[-1]["messages"][4]["content"], "the corrected text is shown with the same number on the next turn")
+    # a mod edits that note while the conversation goes on
+    gid1 = next(int(k) for k, v in cog._memory.items() if v is g1); ts0 = next(x["ts"] for x in g1["notes"] if x["id"] == kid)
+    edited, why = cog.mod_edit_note(gid1, 999, kid, "Favourite is Gura.")
+    ok(why == "ok" and edited["ts"] == ts0 and edited["edited"] > ts0 and edited["source"] == "mod" and not chat.replaceable(edited) and chat.note_stamp(edited) == edited["edited"], "a mod edit keeps the note's date and stamps the change")
+    tf3 = cog._threads[_mid[0]]; count = len(g1["notes"])
+    mode["text"] = f'Hm.<remember about="me" replaces="{kid}">Favourite is Ina after all.</remember>'
+    c = Ctx(user=160, mod=True, name="Fan"); await cog._converse(c, "what do you have on me", [], tf3, via_reply=True)
+    last = calls[-1]["messages"][-1]["content"]
+    ok(f"- [#{kid}, edited by a moderator] Favourite is Gura." in last, f"the mod's wording reaches her in the running conversation, under the same number {last[:200]}")
+    ok(len(g1["notes"]) == count and [x["text"] for x in g1["notes"] if x["about"] == 160] == ["Favourite is Gura."], "she cannot replace the mod's wording, and the attempt is dropped")
+    tf4 = cog._threads[_mid[0]]; mode["text"] = "Ok."
+    c = Ctx(user=160, mod=True, name="Fan"); await cog._converse(c, "fine", [], tf4, via_reply=True)
+    ok("<notes>" not in calls[-1]["messages"][-1]["content"], "shown once, not on every later turn")
+    first, _ = chat.notes_block([edited], {160: "Fan"}, numbered=True)
+    ok("- Favourite is Gura." in first and "[#" not in first, "at the start of a conversation a mod's note stays bare")
+    # a mod's note about themselves is theirs to correct by talking to her
+    own, why = cog.mod_edit_note(gid1, 160, kid, "Favourite is Mumei.")
+    ok(why == "ok" and own["source"] == "mod" and chat.replaceable(own), "a note a mod wrote about themselves is replaceable")
+    tf5 = cog._threads[_mid[0]]; mode["text"] = f'Fixed.<remember about="me" replaces="{kid}">Favourite is Fauna.</remember>'
+    c = Ctx(user=160, mod=True, name="Fan"); await cog._converse(c, "actually Fauna", [], tf5, via_reply=True)
+    now_ = next(x for x in g1["notes"] if x["id"] == kid)
+    ok(f"- [#{kid}] Favourite is Mumei." in calls[-1]["messages"][-1]["content"] and now_["text"] == "Favourite is Fauna." and now_["source"] == "auto" and "edited" not in now_ and len(g1["notes"]) == count, "she replaces it: one note, hers again")
+    other = {"id": 1, "text": "x", "about": 7, "by": 8, "source": "mod", "ts": 1.0}
+    ok(not chat.replaceable(other) and not chat.replaceable({**other, "about": None, "by": 7}) and chat.replace_note({"enabled": True, "notes": [other]}, 1, "y", user_id=7, now=2.0) == (None, "forbidden"), "a mod's note about someone else stays the mod's")
+    ok(chat._note_ok({**other, "edited": 5.0}) and not chat._note_ok({**other, "edited": "x"}) and not chat._note_ok({**other, "edited": True}) and "edited by a moderator" in chat.CHAT_RULES, "edited is validated; the rules explain the mark")
     g1["notes"].append({"id": g1["next_id"], "text": "Left the server.", "about": 4040, "by": 4040, "source": "auto", "ts": time.time() + 5}); g1["next_id"] += 1
     c = Ctx(user=160, mod=True, name="Fan"); await cog._converse(c, "x", [], cog._threads[_mid[0]], via_reply=True)
     ok("Left the server." not in calls[-1]["messages"][-1]["content"], "a note about someone outside the conversation is not pulled in")
     g1["notes"] = [x for x in g1["notes"] if x["about"] not in (160, 4040)]
     g1["enabled"] = False; c = Ctx(user=160, mod=True, name="Fan"); await cog._converse(c, "x", [], tf, via_reply=True); g1["enabled"] = True
     ok("<notes>" not in calls[-1]["messages"][-1]["content"], "memory switched off mid-conversation: nothing shown")
+    # a mod edits a member's note after the conversation last read the store,
+    # then that member joins: the note is new to her, so it comes without the mark
+    late = {"id": g1["next_id"], "text": "Late fact.", "about": 170, "by": 999, "source": "mod", "ts": 1.0, "edited": time.time() + 5}
+    g1["notes"].append(late); g1["next_id"] += 1
+    ok(late["edited"] > tj.notes_at and 170 not in tj.noted, "(setup: edited after the conversation's last read, member not in it yet)")
+    mode["text"] = "Hi."
+    c = Ctx(user=170, mod=True, name="Late"); await cog._converse(c, "hello", [], tj, via_reply=True)
+    joined = calls[-1]["messages"][-1]["content"]
+    ok('<about_member name="Late">\n- Late fact.\n</about_member>' in joined and "edited by a moderator" not in joined, f"a joiner's note edited by a mod carries no mark {joined[:300]}")
+    g1["notes"].remove(late)
     c = Ctx(user=152, mod=True, name="NoNotes"); await cog._converse(c, "hi", [], tj, via_reply=True)
     last = calls[-1]["messages"][-1]["content"]
     ok("about_member" not in last and last.count("<notes>") == 1 and "Mondays are Mayuri day." in last, "joiner without notes brings none of their own (this branch still gets the server note taken since)")

@@ -505,11 +505,13 @@ guarantees is narrower: a note filed under a member can only come from that memb
 message. A note filed under the server can still mention someone, or be nonsense a member
 talked her into. She may also correct herself: when a member contradicts a note about them ("my favourite is
 Ina, not Kronii"), she replaces that note instead of adding a second one. The code allows this
-only for a note she wrote herself about the member she is answering; the note keeps its number,
+only for a note about the member she is answering that she wrote herself, or that this member
+entered about themselves as a mod; the note keeps its number,
 and a note she took earlier in the same conversation is shown to her again with the next
-message, so "no wait, Ina" as a reply corrects it too;
-and a replacement counts towards the daily limit like a new note. A mod's note, a server note
-or one about someone else is never replaced: next to a mod's note she can only add a second,
+message, so "no wait, Ina" as a reply corrects it too. A note a mod edits while a conversation
+runs reaches her the same way, marked as the mod's wording, which she cannot replace;
+and a replacement counts towards the daily limit like a new note. Any other mod's note, a server note
+or one about someone else is never replaced: next to such a mod's note she can only add a second,
 possibly contradicting one, which a mod then has to tidy up. What she replaces a note with is
 again the model's decision, so a member could talk her into overwriting a correct note about
 themselves with nonsense, or a message in the channel could try to; she is told to ignore
@@ -534,7 +536,10 @@ anything is sent. What she read is not stored; an overheard note records the cha
 message it came from. A note about a member is filed under the author of the message it cites,
 and only if it quotes that message; what the note then says is the model's wording, so a member
 could still try to talk her into noting nonsense about whoever wrote a nearby line — the same
-caveat as above, and a reason for mods to look at overheard notes now and then. The runs show up as `Chat/listen` in the usage statistics; one costs very
+caveat as above, and a reason for mods to look at overheard notes now and then. An automatic run
+whose request fails on a timeout, an API error or a rate limit is tried once more 30 minutes later,
+so a server gets at most 4 runs plus 4 retries a day; not after a refusal or an unusable answer,
+since asking again would only pay for the same result. The runs show up as `Chat/listen` in the usage statistics; one costs very
 roughly 20 to 30 cents on a busy server. Two things are on trial since 2026-12-07: reading every
 active channel instead of the two busiest, and `claude-fable-5-2` every 6 hours instead of
 `claude-opus-5-5` every 3.
@@ -554,6 +559,23 @@ notes it kept. kurisu-web shows that log as a report for the last 1 to 30 days �
 notes, what became of those notes since (still hers, edited by a mod, or deleted), and the
 `Chat/listen` API calls, tokens and estimated cost per day and per kept note. Its channel list
 shows, per channel, the usable lines of her last read and how far a run would read there.
+
+**Tidying up.** Notes pile up over time, overlap or contradict each other. kurisu-web's Memory
+page suggests how to clean them up, and a mod applies or dismisses each suggestion with a click;
+nothing is changed without that click, and there is no "apply all". Two rules are checked every
+time the page loads, at no cost: notes about the same member (or the server) that say the same
+apart from case, spacing and a full stop, exclamation or question mark at the end (a mod's note stays if there is one, otherwise the
+newest), and the notes about a member who has left the server (only once Discord has sent the
+full member list, so nobody present is mistaken for gone). On top of that a mod can start a review
+of all notes on the page: `claude-fable-5-2` at medium effort, at most once an hour per server (5
+minutes after a review that failed). It suggests merging notes that belong together, resolving a
+contradiction into the current state, rewording an unclear note, or deleting one that should never
+have been kept, each with a short reason; at most 12 per review, and often none. A suggestion
+disappears as soon as a note it names is changed or deleted, and a dismissed one stays hidden
+until then. Applying a rewrite keeps the oldest note's number and date and deletes the others. If
+all of them were her own notes, the result stays hers, so she can still correct it when the member
+contradicts it later; otherwise it counts as entered by the mod who applied it. A review sends
+every note of the server to the Anthropic API and shows up as `Chat/tidy` in the usage statistics.
 
 When a conversation starts she is given every note about the server and about the members
 taking part (the asker, the authors in the channel context, and anyone who replies later) and
@@ -598,7 +620,8 @@ after the member leaves.
 Mods can do all of this in the web dashboard too (kurisu-web, "Memory" tab): the web API lets
 members with Manage Server and the bot owner list, add, edit and delete notes and switch the
 memory and the listening on or off, exclude single channels from listening (or include them
-again, also one that was deleted since), and start a listening run at once. The bot checks that right in Discord on every such request.
+again, also one that was deleted since), start a listening run at once, and tidy up the notes
+(see above). The bot checks that right in Discord on every such request.
 
 **Web search.** When a question needs current facts (weather, news, prices, …), she may search
 the web for it — normally once per question, and she decides herself whether it is needed. The
@@ -773,7 +796,7 @@ unloaded across restarts, and `management` itself can't be unloaded.
 ### Web API
 
 An HTTP/JSON API (`cogs/webapi.py`), read-only except `POST .../export` and the memory
-endpoints (notes, switches, listening), for a separate web
+endpoints (notes, switches, listening, tidying up), for a separate web
 frontend — mirrors the `stats` cog's queries as JSON instead of Discord embeds, plus
 name/avatar resolution from the bot's live cache. Infra: it appears in `.feature`, but toggling
 it there has no effect. Full request/response reference in [API.md](API.md).
@@ -813,6 +836,7 @@ frontend on the same host calls it over localhost.
 | `PUT /api/guilds/{id}/memory/channels/{cid}` | Exclude a channel from listening, or include it again — manager-tier |
 | `POST` / `GET /api/guilds/{id}/memory/listen` | Start a listening run now / whether one is running and how the last one went — manager-tier |
 | `GET /api/guilds/{id}/memory/listen/report` | Listening runs, notes kept and estimated cost over the last `days` (1–30) — manager-tier |
+| `GET` / `POST /api/guilds/{id}/memory/tidy`, `POST .../memory/tidy/{key}` | Suggestions for tidying up the notes and how the last review went / start a review / apply or dismiss one suggestion, manager-tier |
 | `GET /api/guilds/{id}/llm-usage` | Tokens and estimated cost of the Claude-backed features per day, feature and model (`period`) — manager-tier |
 | `GET /api/llm-usage` | The same across all servers, with a per-server breakdown — bot owner only |
 
@@ -847,7 +871,7 @@ manual setup needed:
 | `cerberus.json` | Cerberus config, including active lockdown state |
 | `palantir.json`, `palantir_messages.json` | Palantir config, message cache |
 | `management.json` | Unloaded extensions, per-guild feature toggles |
-| `chat_memory.json` | Kurisu's chat notes about each server and its members, the memory and listening settings (excluded channels, opt-outs) and a log of her listening runs (numbers only, the last 200 per server) |
+| `chat_memory.json` | Kurisu's chat notes about each server and its members (with when a mod last edited one, `edited`), the memory and listening settings (excluded channels, opt-outs), a log of her listening runs (numbers only, the last 200 per server), whether a failed automatic run is being retried (`listen_retry`), the last review of her notes with its suggestions (`tidy`) and the suggestions a mod dismissed (`tidy_dismissed`, the last 200) |
 | `llm_usage.json` | Rate-limit state of the Claude-backed features (summary, explain, reminders, wrapped, catchup, chat) |
 | `llm_stats.json` | Daily token totals of the Claude-backed features per server, feature and model, kept 400 days; numbers only, shown as estimated cost in the web dashboard |
 | `reminders.json` | Pending reminders |
@@ -924,7 +948,7 @@ archiving is turned on.
 
 ## Tests
 
-`tests/` holds offline checks for the chat cog (answers, notes, listening), the usage
+`tests/` holds offline checks for the chat cog (answers, notes, listening, tidying up), the usage
 statistics, `/summary`, the name triggers and the web API. They never start the bot: Discord
 objects and Claude's answers are fakes, and the data files are redirected to a temp folder.
 
@@ -935,6 +959,8 @@ objects and Claude's answers are fakes, and the data files are redirected to a t
 
 A check passes if it exits 0 and prints no `FAIL` line. They cover the rules in the code
 (what is sent, who a note belongs to, limits, permissions), not how good an answer or a note is.
+They run on every push and pull request through GitHub Actions (`.github/workflows/tests.yml`,
+Python 3.13 with `requirements.txt` installed).
 
 ## Running as a Background Service (systemd)
 

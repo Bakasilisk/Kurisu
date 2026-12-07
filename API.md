@@ -1,10 +1,10 @@
 # Kurisu Web API Specification
 
-Reference for applications consuming the bot's HTTP/JSON API (the `webapi` cog, `cogs/webapi.py`) — read-only except for `POST /api/guilds/{gid}/export`, which starts an on-demand message-export job, and the `/api/guilds/{gid}/memory` endpoints, which manage Kurisu's chat notes, her memory and listening switches, and the channels she listens in, and start a listening run. The canonical consumer is the [kurisu-web](https://github.com/Bakasilisk/kurisu-web) dashboard, but any server-side application holding an API key can use it.
+Reference for applications consuming the bot's HTTP/JSON API (the `webapi` cog, `cogs/webapi.py`) — read-only except for `POST /api/guilds/{gid}/export`, which starts an on-demand message-export job, and the `/api/guilds/{gid}/memory` endpoints, which manage Kurisu's chat notes, her memory and listening switches, and the channels she listens in, start a listening run, and tidy up her notes. The canonical consumer is the [kurisu-web](https://github.com/Bakasilisk/kurisu-web) dashboard, but any server-side application holding an API key can use it.
 
 ## Overview
 
-- **Protocol:** HTTP/1.1, JSON responses (`application/json`), except the CSV download at `GET /api/guilds/{gid}/export/download` which responds `text/csv`. Every endpoint is `GET` except the mutating ones: `POST /api/guilds/{gid}/export`, which starts a background export job, and the memory management under `/api/guilds/{gid}/memory` (`PUT` on `/memory` and `/memory/channels/{cid}`, `POST` on `/memory/notes` and `/memory/listen`, `PATCH`, `DELETE`).
+- **Protocol:** HTTP/1.1, JSON responses (`application/json`), except the CSV download at `GET /api/guilds/{gid}/export/download` which responds `text/csv`. Every endpoint is `GET` except the mutating ones: `POST /api/guilds/{gid}/export`, which starts a background export job, and the memory management under `/api/guilds/{gid}/memory` (`PUT` on `/memory` and `/memory/channels/{cid}`, `POST` on `/memory/notes`, `/memory/listen`, `/memory/tidy` and `/memory/tidy/{key}`, `PATCH`, `DELETE`).
 - **Bind address:** `WEBAPI_HOST`:`WEBAPI_PORT` (defaults `127.0.0.1:8080`). The server binds localhost by default; public exposure is expected to happen via a TLS-terminating reverse proxy (e.g. an `api.` nginx server block).
 - **Availability:** if the `WEBAPI_KEY` environment variable is unset, the server does not start at all. If the bot is running but has recorded no stats yet (`stats.db` missing), endpoints still respond — statistics simply come back as zeros / `null` / empty lists.
 
@@ -27,7 +27,7 @@ Every endpoint carries a documented sensitivity tier, `harmless`, `spicy`, `self
 | `/meta`, `/guilds`, `/overview`, `/growth`, `/top`, `/channels`, `/channels/{cid}`, `/voice`, `/leveling`, `/economy`, `/members/{uid}`, `/members/{uid}/series` | harmless |
 | `/activity`, `/quietest`, `/warnings`, `/security`, `/palantir`, `/verification`, `/moderation`, `/features`, `/export`, `/export/download` | spicy |
 | `/users/{uid}/reminders` | self |
-| `/memory`, `/memory/channels/{cid}`, `/memory/listen`, `/memory/listen/report`, `/memory/notes`, `/memory/notes/{nid}`, `/guilds/{gid}/llm-usage` | manager |
+| `/memory`, `/memory/channels/{cid}`, `/memory/listen`, `/memory/listen/report`, `/memory/tidy`, `/memory/tidy/{key}`, `/memory/notes`, `/memory/notes/{nid}`, `/guilds/{gid}/llm-usage` | manager |
 | `/health`, `/llm-usage` | owner |
 
 **`manager` is the one tier the API enforces itself.** These endpoints (and the two export endpoints that take `requested_by`) require the acting user's id and check it live against Discord on every request: the bot owner, or a current member of the guild with Manage Server. A consumer must take that id from its own authenticated session, never from user input. `/llm-usage` (all guilds) is checked the same way against the bot owner alone.
@@ -50,7 +50,7 @@ Which cogs' data is surfaced through this API, and which are deliberately left o
 | export | yes (spicy) | `POST`/`GET /export` (job start/status) + `GET /export/download` (CSV) — on-demand message export (4 weeks by default, 1–12 selectable via the `weeks` body field), the one endpoint family that returns message content; sourced live from Discord via `channel.history`, never from palantir's cache |
 | reminders | yes (self) | `/users/{uid}/reminders` — a user's own pending reminders only |
 | anilist, triggers, captions, aidetect, trace | no | stateless — nothing persisted |
-| chat | notes (manager) | `/memory` + `/memory/notes` — Kurisu's notes about the server and its members, read and write, through the live Chat cog; conversations are in memory only and never exposed |
+| chat | notes (manager) | `/memory` + `/memory/notes` + `/memory/tidy` — Kurisu's notes about the server and its members, read and write, through the live Chat cog; conversations are in memory only and never exposed |
 | llm (helper) | yes (manager / owner) | `/guilds/{gid}/llm-usage`, `/llm-usage` — daily token totals per feature and model from `llm_stats.json` with an estimated cost; no content, no user ids |
 | summary, explain | no | rate-limit state (`llm_usage.json`) is persisted, visible through `/health` as file size/mtime only; both appear in `/features` |
 | management | config only (spicy) | `/features` — per-guild `.feature` toggle state, one entry per toggleable cog; global disable state also surfaced |
@@ -92,10 +92,14 @@ Errors are JSON objects with a single `error` string:
 | `409` | `{"error": "disabled"}` | `POST /memory/listen`: chat is disabled for this guild, the bot has no API key, or memory is off |
 | `409` | `{"error": "off"}` | `POST /memory/listen`: listening is switched off for this guild |
 | `409` | `{"error": "busy"}` | `POST /memory/listen`: a listening run (automatic or manual) is going on in this guild |
-| `409` | `{"error": "early", "retry_after": <int>}` | `POST /memory/listen`: the last run was less than 15 minutes ago; `retry_after` is in seconds |
+| `409` | `{"error": "early", "retry_after": <int>}` | `POST /memory/listen`: the last run was less than 15 minutes ago; `POST /memory/tidy`: the last review was less than an hour ago (5 minutes after a failed one); `retry_after` is in seconds |
+| `409` | `{"error": "busy"}` / `{"error": "empty"}` / `{"error": "unavailable"}` | `POST /memory/tidy`: a review is going on / the guild has no notes / the bot has no API key |
+| `409` | `{"error": "stale"}` | `POST /memory/tidy/{key}` with `apply`: a note the suggestion names changed or is gone since |
+| `400` | `{"error": "bad action"}` | `POST /memory/tidy/{key}`: `action` is neither `apply` nor `dismiss` |
+| `404` | `{"error": "unknown suggestion"}` | `POST /memory/tidy/{key}`: the key is no current suggestion |
 | `500` | `{"error": "internal error"}` | unhandled server error (details in the bot log) |
 | `503` | `{"error": "export unavailable"}` | the `export` cog isn't loaded |
-| `503` | `{"error": "chat unavailable"}` | memory endpoints: the `chat` cog isn't loaded (`/memory/listen`, `/memory/channels/{cid}`: or predates the endpoint) |
+| `503` | `{"error": "chat unavailable"}` | memory endpoints: the `chat` cog isn't loaded (`/memory/listen`, `/memory/channels/{cid}`, `/memory/tidy`: or predates the endpoint) |
 | `503` | `{"error": "llm unavailable"}` | llm-usage: the LLM helper can't be imported (Anthropic SDK missing) |
 
 Note: requesting stats for a **user** the bot doesn't know is *not* an error — see `/members/{uid}` below.
@@ -858,6 +862,71 @@ The bot logs `listening run started by mod <requested_by> in guild <gid> (web)` 
 - `cost` is `null` where it can't be priced: a day with tokens of a model without a price, every total that includes such a day, or everywhere while the bot's LLM helper predates this report (it is loaded at bot start, so until the next restart; the token counts are then `0` too). `cost_per_kept_note` is `cost / notes_kept` when both are above 0, else `null`.
 - `503 {"error": "chat unavailable"}` also if the running `chat` cog predates this endpoint.
 
+### GET `/api/guilds/{gid}/memory/tidy`
+
+**Tier: manager.** Query `requested_by`. Suggestions for tidying up the guild's notes, and how the last review went:
+
+```json
+{
+  "state": "idle",
+  "available": true,
+  "model": "claude-fable-5-2",
+  "effort": "medium",
+  "reviewed_at": "2026-12-07T14:03:00.120000+00:00",
+  "outcome": "ok",
+  "reviewed_notes": 42,
+  "retry_after": 0,
+  "suggestions": [
+    {
+      "key": "3f9c0a1b2c3d4e5f",
+      "kind": "rewrite",
+      "source": "review",
+      "rule": null,
+      "about": "123456789012345678",
+      "notes": [
+        {"id": 12, "text": "Favourite is Kronii.", "source": "auto"},
+        {"id": 31, "text": "Favourite VTuber is Ina.", "source": "listen"}
+      ],
+      "keep": null,
+      "text": "Favourite VTuber is Ina (used to be Kronii).",
+      "reason": "Two notes name different favourites; the newer one is the current state."
+    }
+  ]
+}
+```
+
+- `state`: `running` while a review is going on in the guild (from the moment the `POST` below has answered `202`), else `idle`. `available` is `false` when the bot has no API key, so a review can't be started. `model` and `effort` are what a review runs on.
+- `reviewed_at` (ISO 8601, UTC) is when the last review ended, `outcome` is `ok` or `failed` (the request didn't go through or the answer was unusable; it then left no suggestions), `reviewed_notes` how many notes it read. All three are `null` if there never was one. The last review is stored with the notes, so it survives restarts.
+- `retry_after`: seconds until a review may be started again, `0` if it may now (the other refusals of the `POST` aren't reflected here).
+- `suggestions` lists the rule suggestions first, then those of the last review. Rules are computed on every request and cost nothing: `duplicate` (notes about the same subject that say the same apart from case, spacing and the punctuation they end with (`.`, `!`, `?`, `…`); `keep` is the one that stays, a mod's note if there is one, else the newest) and `left` (every note about a member who is no longer on the server; only reported once the bot's member cache of the guild is complete). Rule suggestions are always `delete` with `text` and `reason` `null`. A review suggestion has `rule` and `keep` `null` and always a `reason`.
+- `kind`: `rewrite` turns all `notes` into one note with `text`; the oldest keeps its number, the others are deleted. A single note may be rewritten too. `delete` deletes all `notes`.
+- `about` is the user id (a string) all notes of the suggestion are about, `null` for the server. `notes` is oldest first, each `{"id", "text", "source"}`; `keep` has the same shape.
+- `key` is 16 hex characters, computed over what the suggestion does and the current id, subject and text of every note it names. It is stable while those notes are unchanged; once one of them changes or is deleted (or, for a rewrite, another note about the same subject comes to say its text) the suggestion is stale and no longer listed (a rule suggestion may reappear under a new key). Dismissed suggestions are never listed.
+- `503 {"error": "chat unavailable"}` also if the running `chat` cog predates this endpoint.
+
+### POST `/api/guilds/{gid}/memory/tidy`
+
+**Tier: manager.** Body `{"requested_by": "<uid>"}`. Starts a review of all of the guild's notes by Claude and answers `202 {"state": "running"}` at once; the review takes up to about 3 minutes, so poll the `GET` above until `state` is `idle`. It sends every note of the guild (with its number, date and whether a mod wrote it, and the members' current display names) and nothing else. Its suggestions are checked by the bot before they are stored: notes that exist, all about one subject, each note in at most one suggestion, at most 8 notes and at most 12 suggestions, a rewrite text that is not empty, changes something and doesn't repeat another note. A note changed while the review ran drops the suggestions that name it. If the `chat` cog is reloaded while a review runs, its result is discarded and the last review stays as it was. Memory being off doesn't prevent a review.
+
+- `409 {"error": "unavailable"}`: the bot has no API key.
+- `409 {"error": "empty"}`: the guild has no notes.
+- `409 {"error": "busy"}`: a review is going on in this guild.
+- `409 {"error": "early", "retry_after": <int>}`: at most one review per guild an hour after one that worked, 5 minutes after one that failed, counted from when it ended; `retry_after` is the seconds left.
+- `503 {"error": "chat unavailable"}` also if the running `chat` cog predates this endpoint.
+
+The bot logs `notes review started by mod <requested_by> in guild <gid> (web)` and how many notes it read and suggestions it kept, never note text. The review shows up as `Chat/tidy` in [`/guilds/{gid}/llm-usage`](#get-apiguildsgidllm-usage).
+
+### POST `/api/guilds/{gid}/memory/tidy/{key}`
+
+**Tier: manager.** Body `{"requested_by": "<uid>", "action": "apply" | "dismiss"}`. Nothing is ever applied without this call, one suggestion at a time.
+
+- `apply` → `200 {"ok": true, "action": "apply", "deleted": [31], "note": <note object>}`: `deleted` are the ids removed, `note` is the note that remains after a `rewrite` (the object of [`GET /memory`](#get-apiguildsgidmemory)), `null` after a `delete`. The remaining note keeps its number and `ts`. If every note of the suggestion was one Kurisu may replace herself (her own notes about a member, or one the member entered about themselves), it keeps its `source`, `by` and `channel`, so she can still correct it when the member contradicts it later; otherwise it becomes `source: "mod"` with `by` = the requester, keeping the `channel` of an overheard note, like an edit.
+- `dismiss` → `200 {"ok": true, "action": "dismiss"}`: the suggestion is no longer listed until a note it names changes. Dismissing it again is fine. The bot keeps the last 200 dismissed keys per guild.
+- `400 {"error": "bad action"}` if `action` is anything else (checked after `requested_by`).
+- `404 {"error": "unknown suggestion"}` if `{key}` is no current suggestion. For `dismiss` this includes a review suggestion that went stale.
+- `409 {"error": "stale"}` (`apply` only): a review suggestion whose notes changed or are gone since, or a rewrite whose text another note about the same subject says by now. A rule suggestion whose notes changed has a new key, so its old key is `404`.
+- `503 {"error": "chat unavailable"}` also if the running `chat` cog predates this endpoint.
+
 ### POST `/api/guilds/{gid}/memory/notes`
 
 **Tier: manager.** Body `{"requested_by": "<uid>", "text": "…", "about": "<uid>" | null}`. `about` is a user id, not checked for membership (omit or `null` for the server). The text is cleaned like every note (one line, mentions and tags defused) and cut to `note_limit` characters.
@@ -877,7 +946,7 @@ The bot logs `listening run started by mod <requested_by> in guild <gid> (web)` 
 
 **Tier: manager.** Bulk delete, query `requested_by` plus exactly one of `about=<uid>` (every note about that user, also one who left) or `all=confirm` (every note of the guild). → `{"deleted": <count>}`. `400` if neither or both are given, or `all` isn't the literal `confirm`.
 
-Every memory change is logged by the bot with the guild and `requested_by`, plus the note id (add, edit, delete), the number of notes removed (bulk delete), the new state (on/off) or the channel id and whether it was excluded or included (marked `web` in the log line) — never the note text.
+Every memory change is logged by the bot with the guild and `requested_by`, plus the note id (add, edit, delete), the number of notes removed (bulk delete), the new state (on/off), the channel id and whether it was excluded or included, or the suggestion key with the ids kept and deleted (marked `web` in the log line), never the note text.
 
 ## Data notes
 
