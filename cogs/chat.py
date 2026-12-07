@@ -99,12 +99,13 @@ LISTEN_MIN_MESSAGES = 20
 # LISTEN_CHANNELS only bounds the history requests; what bounds the cost is
 # LISTEN_TRANSCRIPT_CHARS (roughly 15-20k input tokens on LISTEN_MODEL).
 LISTEN_CHANNELS = 10
-# 200 since 2026-12-07: over 90 days only the busiest channel (61% of all
-# messages) passed 100 in a 6-hour window (30% of windows; 100 saw 78% of its
-# messages, 200 sees 95%); no other channel came near it, so in effect this
-# only lets her read that one further back. LISTEN_TRANSCRIPT_CHARS still caps
-# the whole run (~800 lines at the server's ~47 characters per message).
-LISTEN_MESSAGES_PER_CHANNEL = 200
+LISTEN_MESSAGES_PER_CHANNEL = 100
+# The busiest channel of a run reads further back. Over 90 days (2026-12-07)
+# one channel carried 61% of the main server's messages and passed 100 in 30%
+# of 6-hour windows (100 saw 78% of its messages, 200 sees 95%); no other
+# channel came near that, so the rest keep 100. LISTEN_TRANSCRIPT_CHARS still
+# caps the whole run (~800 lines at that server's ~47 characters a message).
+LISTEN_MESSAGES_BUSIEST = 200
 LISTEN_TRANSCRIPT_CHARS = 60_000
 LISTEN_MAX_NOTES = 2
 LISTEN_QUOTE_MIN_CHARS = 8  # a note must quote this much of the line it cites
@@ -615,6 +616,12 @@ def listen_channel_ok(channel, guild, excluded) -> bool:
     return mine.view_channel and mine.read_message_history
 
 
+def listen_read_limit(rank: int) -> int:
+    """How many messages a run reads from the channel at `rank` (0 = the
+    busiest since the last run)."""
+    return LISTEN_MESSAGES_BUSIEST if rank == 0 else LISTEN_MESSAGES_PER_CHANNEL
+
+
 def build_listen_transcript(channels, optout, limit: int = LISTEN_TRANSCRIPT_CHARS) -> tuple[str, dict, dict]:
     """The <overheard> block for `channels` ([(channel, messages oldest
     first)]), where each line came from ({line number: (author id, channel
@@ -975,6 +982,19 @@ class Chat(commands.Cog):
             return None, "off"
         return memory, ""
 
+    def _busy_channels(self, guild, memory) -> list:
+        """[(channel, messages counted since the last run)] a run would read
+        now: busiest first, only channels she may listen in, at most
+        LISTEN_CHANNELS. Reads only."""
+        heard = self._heard.get(guild.id, {})
+        excluded = set(memory["listen_exclude"])
+        busy = []
+        for channel_id, count in sorted(heard.items(), key=lambda kv: kv[1], reverse=True):
+            channel = guild.get_channel(channel_id)
+            if channel is not None and listen_channel_ok(channel, guild, excluded):
+                busy.append((channel, count))
+        return busy[:LISTEN_CHANNELS]
+
     async def _listen_once(self, guild, now: float | None = None) -> str:
         """One listening run for `guild` if one is due. Returns what happened
         ("ok", or why nothing ran) for the log and the tests."""
@@ -987,15 +1007,7 @@ class Chat(commands.Cog):
             return why
         if now - memory["listen_at"] < LISTEN_INTERVAL_SECONDS:
             return "early"
-        heard = self._heard.get(guild.id, {})
-        excluded = set(memory["listen_exclude"])
-        busy = []
-        for channel_id, count in sorted(heard.items(), key=lambda kv: kv[1], reverse=True):
-            channel = guild.get_channel(channel_id)
-            if channel is not None and listen_channel_ok(channel, guild, excluded):
-                busy.append((channel, count))
-        # Only what a run would read counts.
-        busy = busy[:LISTEN_CHANNELS]
+        busy = self._busy_channels(guild, memory)
         if sum(count for _, count in busy) < LISTEN_MIN_MESSAGES:
             return "quiet"
         # Booked before anything is fetched or sent: whatever happens next,
@@ -1006,11 +1018,11 @@ class Chat(commands.Cog):
 
         after = discord.utils.utcnow() - timedelta(seconds=LISTEN_INTERVAL_SECONDS)
         channels = []
-        for channel, _ in busy:
+        for rank, (channel, _) in enumerate(busy):
             try:
                 messages = [
                     m async for m in channel.history(
-                        limit=LISTEN_MESSAGES_PER_CHANNEL, after=after, oldest_first=False
+                        limit=listen_read_limit(rank), after=after, oldest_first=False
                     )
                 ]
             except Exception:
@@ -1377,8 +1389,14 @@ class Chat(commands.Cog):
         """Every channel she could listen in, in server order, each with
         whether a mod excluded it; then every excluded id that no longer
         passes the check (deleted, hidden, age-restricted), so a stale
-        exclusion can still be lifted. Reads only, like memory_state."""
-        excluded = guild_memory(self._memory, guild.id)["listen_exclude"]
+        exclusion can still be lifted. Each also carries how many messages
+        were counted there since the last run ("heard") and how many the next
+        run would read ("read_limit"; None where it wouldn't read at all, by
+        the ranking as it stands now). Reads only, like memory_state."""
+        memory = guild_memory(self._memory, guild.id)
+        excluded = memory["listen_exclude"]
+        heard = self._heard.get(guild.id, {})
+        limits = {c.id: listen_read_limit(rank) for rank, (c, _) in enumerate(self._busy_channels(guild, memory))}
 
         def entry(channel_id, channel, eligible):
             category = getattr(channel, "category", None) if channel is not None else None
@@ -1388,6 +1406,8 @@ class Chat(commands.Cog):
                 "category": category.name if category is not None else None,
                 "excluded": channel_id in excluded,
                 "eligible": eligible,
+                "heard": heard.get(channel_id, 0),
+                "read_limit": limits.get(channel_id),
             }
 
         # The check itself stays in listen_channel_ok; with an empty set it

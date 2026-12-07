@@ -767,9 +767,9 @@ Query: `requested_by` (required, see the manager tier), `period` = `week` | `mon
   "listening": true,
   "note_limit": 200,
   "channels": [
-    {"id": "…", "name": "general", "category": "Text", "excluded": false, "eligible": true},
-    {"id": "…", "name": "bot_spam", "category": null, "excluded": true, "eligible": true},
-    {"id": "…", "name": null, "category": null, "excluded": true, "eligible": false}
+    {"id": "…", "name": "general", "category": "Text", "excluded": false, "eligible": true, "heard": 34, "read_limit": 200},
+    {"id": "…", "name": "bot_spam", "category": null, "excluded": true, "eligible": true, "heard": 6, "read_limit": null},
+    {"id": "…", "name": null, "category": null, "excluded": true, "eligible": false, "heard": 0, "read_limit": null}
   ],
   "notes": [
     {"id": 14, "text": "Only drinks Dr Pepper.", "about": {"id": "…", "name": "Rin", "avatar": "…"}, "by": {"id": "…", "name": "Rin", "avatar": "…"}, "source": "auto", "channel": null, "ts": "2026-12-06T18:02:11+00:00"}
@@ -779,7 +779,7 @@ Query: `requested_by` (required, see the manager tier), `period` = `week` | `mon
 
 - `notes` is newest first (`ts` is `null` only for a note whose stored time is unusable). `about` is the member the note is about, or `null` for a note about the server; `by` is the member whose message produced it (`source: "auto"`, written by Kurisu while answering that member, or `source: "listen"`, written by her from a public channel she read on her own) or the mod who entered or last edited it (`source: "mod"`). `channel` is `{"id", "name"}` for a `listen` note (`name` is `null` once the channel is gone); a `listen` note a mod edited becomes `source: "mod"` and keeps its `channel`, so `mod` plus a `channel` means "originally overheard there". Otherwise `null`. Both are [user objects](#shared-objects); someone who left has `name: "Unknown"`.
 - `enabled: false` means she neither reads nor takes notes; the stored ones are kept. `listening` says whether she also takes notes from public channels on her own; it only has an effect while `enabled` is true. Who opted out is not exposed.
-- `channels` lists, in the server's channel order, every text channel she could listen in (`eligible: true`: a plain text channel @everyone can see, not age-restricted, whose history she can read), each with whether a mod `excluded` it; after them every excluded channel that no longer qualifies or was deleted (`eligible: false`, `excluded: true`, `name`/`category` `null` once the channel is gone), so a stale exclusion can still be lifted. `category` is the channel's category name or `null`. The field is **absent** (not empty) while the running `chat` cog predates it; a consumer should then hide the section.
+- `channels` lists, in the server's channel order, every text channel she could listen in (`eligible: true`: a plain text channel @everyone can see, not age-restricted, whose history she can read), each with whether a mod `excluded` it; after them every excluded channel that no longer qualifies or was deleted (`eligible: false`, `excluded: true`, `name`/`category` `null` once the channel is gone), so a stale exclusion can still be lifted. `category` is the channel's category name or `null`. `heard` is how many messages she counted there since her last listening run (in memory only, so it starts over when the bot or the `chat` cog restarts). `read_limit` is how many of a channel's newest messages the next run would read as things stand: 200 for the busiest channel by `heard`, 100 for the others she would read (at most 10), `null` where she wouldn't read at all (excluded, not eligible, nothing heard, or past the tenth). Both are `0`/`null` in an older bot that predates them. The field is **absent** (not empty) while the running `chat` cog predates it; a consumer should then hide the section.
 - `503 {"error": "chat unavailable"}` if the `chat` cog isn't loaded (all memory endpoints).
 
 ### PUT `/api/guilds/{gid}/memory`
@@ -788,7 +788,7 @@ Query: `requested_by` (required, see the manager tier), `period` = `week` | `mon
 
 ### PUT `/api/guilds/{gid}/memory/channels/{cid}`
 
-**Tier: manager.** Body `{"requested_by": "<uid>", "excluded": true|false}` → `200` with the channel's entry as in `channels` above (`{"id", "name", "category", "excluded", "eligible"}`), after the change. Lifting a stale exclusion (`eligible: false`) answers with `excluded: false, eligible: false`; the channel then no longer appears in `channels`.
+**Tier: manager.** Body `{"requested_by": "<uid>", "excluded": true|false}` → `200` with the channel's entry as in `channels` above (`{"id", "name", "category", "excluded", "eligible", "heard", "read_limit"}`), after the change. Lifting a stale exclusion (`eligible: false`) answers with `excluded: false, eligible: false, heard: 0, read_limit: null`; the channel then no longer appears in `channels`.
 
 - `400 {"error": "invalid channel id"}` if `{cid}` isn't an integer, `{"error": "invalid excluded"}` if `excluded` is missing or isn't a JSON boolean.
 - `404 {"error": "unknown channel"}` if `{cid}` is in neither part of `channels` — only a channel she could listen in, or one already excluded, can be switched.

@@ -1304,6 +1304,8 @@ class WebAPI(commands.Cog):
             "category": entry["category"],
             "excluded": entry["excluded"],
             "eligible": entry["eligible"],
+            "heard": entry.get("heard", 0),
+            "read_limit": entry.get("read_limit"),
         }
 
     async def _handle_memory_set(self, request: web.Request):
@@ -1364,6 +1366,8 @@ class WebAPI(commands.Cog):
                 "category": category.name if category is not None else None,
                 "excluded": False,
                 "eligible": False,
+                "heard": 0,
+                "read_limit": None,
             }
         return web.json_response(self._listen_channel_json(entry))
 
