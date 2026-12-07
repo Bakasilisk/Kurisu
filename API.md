@@ -1,10 +1,10 @@
 # Kurisu Web API Specification
 
-Reference for applications consuming the bot's HTTP/JSON API (the `webapi` cog, `cogs/webapi.py`) — read-only except for `POST /api/guilds/{gid}/export`, which starts an on-demand message-export job, and the `/api/guilds/{gid}/memory` endpoints, which manage Kurisu's chat notes. The canonical consumer is the [kurisu-web](https://github.com/Bakasilisk/kurisu-web) dashboard, but any server-side application holding an API key can use it.
+Reference for applications consuming the bot's HTTP/JSON API (the `webapi` cog, `cogs/webapi.py`) — read-only except for `POST /api/guilds/{gid}/export`, which starts an on-demand message-export job, and the `/api/guilds/{gid}/memory` endpoints, which manage Kurisu's chat notes, her memory and listening switches, and the channels she listens in. The canonical consumer is the [kurisu-web](https://github.com/Bakasilisk/kurisu-web) dashboard, but any server-side application holding an API key can use it.
 
 ## Overview
 
-- **Protocol:** HTTP/1.1, JSON responses (`application/json`), except the CSV download at `GET /api/guilds/{gid}/export/download` which responds `text/csv`. Every endpoint is `GET` except the mutating ones: `POST /api/guilds/{gid}/export`, which starts a background export job, and the note management under `/api/guilds/{gid}/memory` (`PUT`, `POST`, `PATCH`, `DELETE`).
+- **Protocol:** HTTP/1.1, JSON responses (`application/json`), except the CSV download at `GET /api/guilds/{gid}/export/download` which responds `text/csv`. Every endpoint is `GET` except the mutating ones: `POST /api/guilds/{gid}/export`, which starts a background export job, and the memory management under `/api/guilds/{gid}/memory` (`PUT` on `/memory` and `/memory/channels/{cid}`, `POST`, `PATCH`, `DELETE`).
 - **Bind address:** `WEBAPI_HOST`:`WEBAPI_PORT` (defaults `127.0.0.1:8080`). The server binds localhost by default; public exposure is expected to happen via a TLS-terminating reverse proxy (e.g. an `api.` nginx server block).
 - **Availability:** if the `WEBAPI_KEY` environment variable is unset, the server does not start at all. If the bot is running but has recorded no stats yet (`stats.db` missing), endpoints still respond — statistics simply come back as zeros / `null` / empty lists.
 
@@ -27,7 +27,7 @@ Every endpoint carries a documented sensitivity tier, `harmless`, `spicy`, `self
 | `/meta`, `/guilds`, `/overview`, `/growth`, `/top`, `/channels`, `/channels/{cid}`, `/voice`, `/leveling`, `/economy`, `/members/{uid}`, `/members/{uid}/series` | harmless |
 | `/activity`, `/quietest`, `/warnings`, `/security`, `/palantir`, `/verification`, `/moderation`, `/features`, `/export`, `/export/download` | spicy |
 | `/users/{uid}/reminders` | self |
-| `/memory`, `/memory/notes`, `/memory/notes/{nid}`, `/guilds/{gid}/llm-usage` | manager |
+| `/memory`, `/memory/channels/{cid}`, `/memory/notes`, `/memory/notes/{nid}`, `/guilds/{gid}/llm-usage` | manager |
 | `/health`, `/llm-usage` | owner |
 
 **`manager` is the one tier the API enforces itself.** These endpoints (and the two export endpoints that take `requested_by`) require the acting user's id and check it live against Discord on every request: the bot owner, or a current member of the guild with Manage Server. A consumer must take that id from its own authenticated session, never from user input. `/llm-usage` (all guilds) is checked the same way against the bot owner alone.
@@ -83,6 +83,7 @@ Errors are JSON objects with a single `error` string:
 | `401` | `{"error": "unauthorized"}` | missing/invalid `X-API-Key` |
 | `404` | `{"error": "unknown guild"}` | the bot is not in guild `{gid}` (or it isn't cached) |
 | `404` | `{"error": "unknown channel"}` | `/channels/{cid}`: the channel is neither in the guild's cache nor in this guild's recorded stats |
+| `404` | `{"error": "unknown channel"}` | `/memory/channels/{cid}`: the channel is neither one she could listen in nor an excluded one |
 | `400` | `{"error": "invalid json"}` | export start: the POST body isn't valid JSON; memory `POST`/`PUT`/`PATCH`: the body isn't valid JSON or isn't a JSON object |
 | `400` | `{"error": "invalid requested_by"}` | export start/download, memory, llm-usage: `requested_by` (JSON body on `POST`/`PUT`/`PATCH`, query string on `GET`/`DELETE`) is missing or isn't an integer |
 | `403` | `{"error": "not permitted"}` | same endpoints: `requested_by` is neither the bot owner nor a current member with Manage Server in this guild (`/llm-usage`: not the bot owner) |
@@ -765,6 +766,11 @@ Query: `requested_by` (required, see the manager tier), `period` = `week` | `mon
   "enabled": true,
   "listening": true,
   "note_limit": 200,
+  "channels": [
+    {"id": "…", "name": "general", "category": "Text", "excluded": false, "eligible": true},
+    {"id": "…", "name": "bot_spam", "category": null, "excluded": true, "eligible": true},
+    {"id": "…", "name": null, "category": null, "excluded": true, "eligible": false}
+  ],
   "notes": [
     {"id": 14, "text": "Only drinks Dr Pepper.", "about": {"id": "…", "name": "Rin", "avatar": "…"}, "by": {"id": "…", "name": "Rin", "avatar": "…"}, "source": "auto", "channel": null, "ts": "2026-12-06T18:02:11+00:00"}
   ]
@@ -772,12 +778,21 @@ Query: `requested_by` (required, see the manager tier), `period` = `week` | `mon
 ```
 
 - `notes` is newest first (`ts` is `null` only for a note whose stored time is unusable). `about` is the member the note is about, or `null` for a note about the server; `by` is the member whose message produced it (`source: "auto"`, written by Kurisu while answering that member, or `source: "listen"`, written by her from a public channel she read on her own) or the mod who entered or last edited it (`source: "mod"`). `channel` is `{"id", "name"}` for a `listen` note (`name` is `null` once the channel is gone); a `listen` note a mod edited becomes `source: "mod"` and keeps its `channel`, so `mod` plus a `channel` means "originally overheard there". Otherwise `null`. Both are [user objects](#shared-objects); someone who left has `name: "Unknown"`.
-- `enabled: false` means she neither reads nor takes notes; the stored ones are kept. `listening` says whether she also takes notes from public channels on her own; it only has an effect while `enabled` is true. Which channels are excluded and who opted out is not exposed.
+- `enabled: false` means she neither reads nor takes notes; the stored ones are kept. `listening` says whether she also takes notes from public channels on her own; it only has an effect while `enabled` is true. Who opted out is not exposed.
+- `channels` lists, in the server's channel order, every text channel she could listen in (`eligible: true`: a plain text channel @everyone can see, not age-restricted, whose history she can read), each with whether a mod `excluded` it; after them every excluded channel that no longer qualifies or was deleted (`eligible: false`, `excluded: true`, `name`/`category` `null` once the channel is gone), so a stale exclusion can still be lifted. `category` is the channel's category name or `null`. The field is **absent** (not empty) while the running `chat` cog predates it; a consumer should then hide the section.
 - `503 {"error": "chat unavailable"}` if the `chat` cog isn't loaded (all memory endpoints).
 
 ### PUT `/api/guilds/{gid}/memory`
 
 **Tier: manager.** Body `{"requested_by": "<uid>"}` plus `"enabled": true|false`, `"listening": true|false` or both → `{"enabled": …, "listening": …}` (the state after the change). `400 {"error": "invalid enabled"}` / `{"error": "invalid listening"}` if a given key isn't a JSON boolean, `invalid enabled` also if neither is given.
+
+### PUT `/api/guilds/{gid}/memory/channels/{cid}`
+
+**Tier: manager.** Body `{"requested_by": "<uid>", "excluded": true|false}` → `200` with the channel's entry as in `channels` above (`{"id", "name", "category", "excluded", "eligible"}`), after the change. Lifting a stale exclusion (`eligible: false`) answers with `excluded: false, eligible: false`; the channel then no longer appears in `channels`.
+
+- `400 {"error": "invalid channel id"}` if `{cid}` isn't an integer, `{"error": "invalid excluded"}` if `excluded` is missing or isn't a JSON boolean.
+- `404 {"error": "unknown channel"}` if `{cid}` is in neither part of `channels` — only a channel she could listen in, or one already excluded, can be switched.
+- `503 {"error": "chat unavailable"}` also if the running `chat` cog predates this endpoint.
 
 ### POST `/api/guilds/{gid}/memory/notes`
 
@@ -798,7 +813,7 @@ Query: `requested_by` (required, see the manager tier), `period` = `week` | `mon
 
 **Tier: manager.** Bulk delete, query `requested_by` plus exactly one of `about=<uid>` (every note about that user, also one who left) or `all=confirm` (every note of the guild). → `{"deleted": <count>}`. `400` if neither or both are given, or `all` isn't the literal `confirm`.
 
-Every memory change is logged by the bot with the guild and `requested_by`, plus the note id (add, edit, delete), the number of notes removed (bulk delete) or the new state (on/off) — never the note text.
+Every memory change is logged by the bot with the guild and `requested_by`, plus the note id (add, edit, delete), the number of notes removed (bulk delete), the new state (on/off) or the channel id and whether it was excluded or included (marked `web` in the log line) — never the note text.
 
 ## Data notes
 

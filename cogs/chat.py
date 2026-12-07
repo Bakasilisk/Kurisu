@@ -1368,6 +1368,30 @@ class Chat(commands.Cog):
         notes = sorted(memory["notes"], key=lambda n: n["id"], reverse=True)
         return {"enabled": memory["enabled"], "listen": memory["listen"], "notes": [dict(n) for n in notes]}
 
+    def listen_channels(self, guild) -> list[dict]:
+        """Every channel she could listen in, in server order, each with
+        whether a mod excluded it; then every excluded id that no longer
+        passes the check (deleted, hidden, age-restricted), so a stale
+        exclusion can still be lifted. Reads only, like memory_state."""
+        excluded = guild_memory(self._memory, guild.id)["listen_exclude"]
+
+        def entry(channel_id, channel, eligible):
+            category = getattr(channel, "category", None) if channel is not None else None
+            return {
+                "id": channel_id,
+                "name": channel.name if channel is not None else None,
+                "category": category.name if category is not None else None,
+                "excluded": channel_id in excluded,
+                "eligible": eligible,
+            }
+
+        # The check itself stays in listen_channel_ok; with an empty set it
+        # ignores exclusions, which are reported per entry instead.
+        result = [entry(c.id, c, True) for c in guild.text_channels if listen_channel_ok(c, guild, set())]
+        listed = {e["id"] for e in result}
+        result += [entry(cid, guild.get_channel(cid), False) for cid in excluded if cid not in listed]
+        return result
+
     def mod_add_note(self, guild_id: int, mod_id: int, text: str, about: int | None, *, via: str = "discord"):
         """(note, "ok"), or (None, "empty" | "duplicate")."""
         memory = guild_memory(self._memory, guild_id)

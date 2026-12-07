@@ -575,7 +575,8 @@ after the member leaves.
 
 Mods can do all of this in the web dashboard too (kurisu-web, "Memory" tab): the web API lets
 members with Manage Server and the bot owner list, add, edit and delete notes and switch the
-memory and the listening on or off. The bot checks that right in Discord on every such request.
+memory and the listening on or off, and exclude single channels from listening (or include them
+again, also one that was deleted since). The bot checks that right in Discord on every such request.
 
 **Web search.** When a question needs current facts (weather, news, prices, …), she may search
 the web for it — normally once per question, and she decides herself whether it is needed. The

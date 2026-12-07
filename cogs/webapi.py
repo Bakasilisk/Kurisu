@@ -181,6 +181,7 @@ class WebAPI(commands.Cog):
         r.add_delete("/api/guilds/{gid}/memory/notes", self._handle_notes_delete)
         r.add_patch("/api/guilds/{gid}/memory/notes/{nid}", self._handle_note_edit)
         r.add_delete("/api/guilds/{gid}/memory/notes/{nid}", self._handle_note_delete)
+        r.add_put("/api/guilds/{gid}/memory/channels/{cid}", self._handle_listen_channel_set)
 
     # --- Lifecycle ------------------------------------------------------
 
@@ -1281,12 +1282,29 @@ class WebAPI(commands.Cog):
         if err:
             return err
         state = cog.memory_state(guild.id)
-        return web.json_response({
+        payload = {
             "enabled": state["enabled"],
             "listening": state["listen"],
             "note_limit": cog.NOTE_CHAR_LIMIT,
             "notes": [self._note_json(guild, n) for n in state["notes"]],
-        })
+        }
+        # A Chat cog loaded before listen_channels existed: the field is left
+        # out, and the frontend hides the section.
+        listen_channels = getattr(cog, "listen_channels", None)
+        if listen_channels is not None:
+            payload["channels"] = [self._listen_channel_json(e) for e in listen_channels(guild)]
+        return web.json_response(payload)
+
+    @staticmethod
+    def _listen_channel_json(entry: dict) -> dict:
+        # The id as a string: snowflakes exceed 2^53.
+        return {
+            "id": str(entry["id"]),
+            "name": entry["name"],
+            "category": entry["category"],
+            "excluded": entry["excluded"],
+            "eligible": entry["eligible"],
+        }
 
     async def _handle_memory_set(self, request: web.Request):
         body, err = await self._json_body(request)
@@ -1311,6 +1329,43 @@ class WebAPI(commands.Cog):
             setters[key](guild.id, uid, body[key], via="web")
         state = cog.memory_state(guild.id)
         return web.json_response({"enabled": state["enabled"], "listening": state["listen"]})
+
+    async def _handle_listen_channel_set(self, request: web.Request):
+        body, err = await self._json_body(request)
+        if err:
+            return err
+        guild, uid, err = await self._manager_or_error(request, body)
+        if err:
+            return err
+        cog, err = self._chat_cog()
+        if err:
+            return err
+        if getattr(cog, "listen_channels", None) is None:
+            return web.json_response({"error": "chat unavailable"}, status=503)
+        cid = self._int_or_none(request.match_info["cid"])
+        if cid is None:
+            return web.json_response({"error": "invalid channel id"}, status=400)
+        excluded = body.get("excluded")
+        if not isinstance(excluded, bool):
+            return web.json_response({"error": "invalid excluded"}, status=400)
+        # Only a channel the list offers can be switched: an eligible one, or
+        # a stale exclusion being lifted.
+        if not any(e["id"] == cid for e in cog.listen_channels(guild)):
+            return web.json_response({"error": "unknown channel"}, status=404)
+        cog.mod_set_listen_channel(guild.id, uid, cid, excluded, via="web")
+        entry = next((e for e in cog.listen_channels(guild) if e["id"] == cid), None)
+        if entry is None:
+            # A lifted stale exclusion drops out of the list.
+            channel = guild.get_channel(cid)
+            category = getattr(channel, "category", None)
+            entry = {
+                "id": cid,
+                "name": channel.name if channel is not None else None,
+                "category": category.name if category is not None else None,
+                "excluded": False,
+                "eligible": False,
+            }
+        return web.json_response(self._listen_channel_json(entry))
 
     async def _handle_note_add(self, request: web.Request):
         body, err = await self._json_body(request)
