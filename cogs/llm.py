@@ -264,11 +264,14 @@ async def _ask(*, model, system, content, messages, max_tokens, effort, schema, 
         # Anything else the SDK raises (e.g. APIResponseValidationError).
         logger.error("%s: Anthropic SDK error", log_name, exc_info=True)
         raise LLMUnavailable("service") from None
-    except (pydantic.ValidationError, json.JSONDecodeError):
+    except (pydantic.ValidationError, json.JSONDecodeError) as e:
         # messages.parse validates inside the SDK call, so malformed or
         # truncated JSON surfaces here — including a refusal/max_tokens stop
         # whose partial text isn't valid JSON (indistinguishable from outside).
-        logger.error("%s: structured output failed to validate", log_name, exc_info=True)
+        # No traceback: pydantic's message quotes the model's raw output,
+        # which can be text drawn from members' messages.
+        errors = e.error_count() if isinstance(e, pydantic.ValidationError) else 1
+        logger.error("%s: structured output failed to validate (%s, %d errors)", log_name, type(e).__name__, errors)
         raise LLMUnavailable("empty") from None
 
     stop_reason = response.stop_reason

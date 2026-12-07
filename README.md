@@ -507,6 +507,24 @@ talked her into. At most 5 notes per member
 per 24 hours are taken from one member's messages. There is no limit on how many notes are
 kept and nothing is deleted automatically.
 
+**Listening.** Where memory is on she also listens on her own, unless a mod turns that off:
+at most once every 3 hours per server, and only if at least 20 messages were written in
+eligible channels since the last run (and enough of them fall into the last 3 hours), she reads
+the newest messages (up to 100 each, text only, a member's repeated identical messages only once) of the public channels that were active, busiest
+first, up to 10 channels and about 60,000 characters in all, and may keep up to 2 notes from them, under the same rules and the same daily
+limit per member as above. "Public" means a text channel `@everyone` can see and read; she never
+listens in age-restricted or private channels (or anywhere on a server that is age-restricted
+as a whole), threads or voice-channel chats, nor in a channel a mod excluded. Each run sends that stretch of chat, plus the notes she already has about the
+people in it, to the Anthropic API — messages from members who never talked to her included.
+A member who doesn't want that runs `/mynotes optout`: their messages are then left out before
+anything is sent. What she read is not stored; an overheard note records the channel and whose
+message it came from. A note about a member is filed under the author of the message it cites,
+and only if it quotes that message; what the note then says is the model's wording, so a member
+could still try to talk her into noting nonsense about whoever wrote a nearby line — the same
+caveat as above, and a reason for mods to look at overheard notes now and then. The runs show up as `Chat/listen` in the usage statistics; one costs up
+to about 10 cents on a busy server (reading every active channel instead of the two busiest is on
+trial since 2026-12-07).
+
 When a conversation starts she is given every note about the server and about the members
 taking part (the asker, the authors in the channel context, and anyone who replies later) and
 decides herself which ones matter. She uses them in her public answers; she is told not to
@@ -517,11 +535,14 @@ recite them on request. Mods (Manage Server, bot owner) manage the notes:
 | `memory` | Whether memory is on and how many notes there are |
 | `memory list [member] [page]` | Show the notes with number, subject, origin and date. Slash only, so only you see them |
 | `memory add [member] <text>` | Enter a note about the server, or about a member (on `.`, mention them or give their ID) |
-| `memory edit <number> <text>` | Replace a note's text |
+| `memory edit <number> <text>` | Replace a note's text. It then counts as entered by you; an overheard note keeps the channel it started in |
 | `memory forget <number>` | Delete one note |
 | `memory forget-member <member>` | Delete every note about one member (`.memory forget-member <ID>` also works for someone who left) |
 | `memory clear confirm` | Delete all notes of this server |
-| `memory off` / `memory on` | Stop or resume reading and taking notes; existing notes are kept |
+| `memory off` / `memory on` | Stop or resume reading and taking notes (listening included); existing notes are kept |
+| `memory listen` | Whether she listens in public channels, and which ones are excluded |
+| `memory listen off` / `memory listen on` | She only takes notes when someone talks to her / she also listens (the default) |
+| `memory listen exclude <channel>` / `memory listen include <channel>` | Keep her from listening in one channel / undo that |
 
 Every member can look at and delete what she has noted about them:
 
@@ -529,6 +550,9 @@ Every member can look at and delete what she has noted about them:
 |---|---|
 | `mynotes` | The notes about you on this server. Slash only, so only you see them |
 | `mynotes forget <number\|all>` | Delete one of the notes about you, or all of them |
+| `mynotes optout` / `mynotes optin` | She skips your messages when she listens in public channels / undo that. Notes she already has stay until you delete them, and she still takes notes when you talk to her |
+
+`/mynotes` also says whether she listens on this server and how to opt out.
 
 `/summary` and `/catchup` read the notes too, when chat and its memory are on: the notes about
 the server and about the members who wrote in the summarised stretch go along, only so that
@@ -542,7 +566,7 @@ after the member leaves.
 
 Mods can do all of this in the web dashboard too (kurisu-web, "Memory" tab): the web API lets
 members with Manage Server and the bot owner list, add, edit and delete notes and switch the
-memory on or off. The bot checks that right in Discord on every such request.
+memory and the listening on or off. The bot checks that right in Discord on every such request.
 
 **Web search.** When a question needs current facts (weather, news, prices, …), she may search
 the web for it — normally once per question, and she decides herself whether it is needed. The

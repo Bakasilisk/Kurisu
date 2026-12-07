@@ -738,7 +738,7 @@ Query: `requested_by` (required, see the manager tier), `period` = `week` | `mon
 ```
 
 - Counting starts when the bot first runs a version that has it; `since` is the first UTC day on file with data for this guild (`null` if none), independent of `period`. Nothing is backfilled.
-- `days` lists only UTC days with data, oldest first. `features` has one row per feature **and serving model**, most expensive first; `feature` is the caller's log name (`Chat`, `Summary`, `Catchup`, `Explain`, `Stats/Wrapped`, `Cerberus/assess`; `Reminders` only in `/api/llm-usage`, under `"global"`).
+- `days` lists only UTC days with data, oldest first. `features` has one row per feature **and serving model**, most expensive first; `feature` is the caller's log name (`Chat`, `Summary`, `Catchup`, `Explain`, `Stats/Wrapped`, `Chat/listen`, `Cerberus/assess`; `Reminders` only in `/api/llm-usage`, under `"global"`).
 - `cost` is USD, list price, computed at request time from a price table in `cogs/llm.py` — an estimate, not an invoice. A model without a known price (e.g. one a server-side fallback answered with) has `cost: null`, contributes nothing to the sums, and sets `totals.unpriced`.
 - `calls` counts finished requests of a feature, `failed` those that produced no usable answer. A failed call may carry no tokens: a timeout reports none, and neither does a structured answer (Wrapped, Cerberus, reminders) that fails validation, although it was billed — so the estimate runs slightly low when calls fail. `input` excludes cached tokens (`cache_read`, `cache_write`). `searches` are web searches.
 - `503 {"error": "llm unavailable"}` if the helper can't be imported.
@@ -763,20 +763,21 @@ Query: `requested_by` (required, see the manager tier), `period` = `week` | `mon
 ```json
 {
   "enabled": true,
+  "listening": true,
   "note_limit": 200,
   "notes": [
-    {"id": 14, "text": "Only drinks Dr Pepper.", "about": {"id": "…", "name": "Rin", "avatar": "…"}, "by": {"id": "…", "name": "Rin", "avatar": "…"}, "source": "auto", "ts": "2026-12-06T18:02:11+00:00"}
+    {"id": 14, "text": "Only drinks Dr Pepper.", "about": {"id": "…", "name": "Rin", "avatar": "…"}, "by": {"id": "…", "name": "Rin", "avatar": "…"}, "source": "auto", "channel": null, "ts": "2026-12-06T18:02:11+00:00"}
   ]
 }
 ```
 
-- `notes` is newest first (`ts` is `null` only for a note whose stored time is unusable). `about` is the member the note is about, or `null` for a note about the server; `by` is the member whose message produced it (`source: "auto"`, written by Kurisu) or the mod who entered or last edited it (`source: "mod"`). Both are [user objects](#shared-objects); someone who left has `name: "Unknown"`.
-- `enabled: false` means she neither reads nor takes notes; the stored ones are kept.
+- `notes` is newest first (`ts` is `null` only for a note whose stored time is unusable). `about` is the member the note is about, or `null` for a note about the server; `by` is the member whose message produced it (`source: "auto"`, written by Kurisu while answering that member, or `source: "listen"`, written by her from a public channel she read on her own) or the mod who entered or last edited it (`source: "mod"`). `channel` is `{"id", "name"}` for a `listen` note (`name` is `null` once the channel is gone); a `listen` note a mod edited becomes `source: "mod"` and keeps its `channel`, so `mod` plus a `channel` means "originally overheard there". Otherwise `null`. Both are [user objects](#shared-objects); someone who left has `name: "Unknown"`.
+- `enabled: false` means she neither reads nor takes notes; the stored ones are kept. `listening` says whether she also takes notes from public channels on her own; it only has an effect while `enabled` is true. Which channels are excluded and who opted out is not exposed.
 - `503 {"error": "chat unavailable"}` if the `chat` cog isn't loaded (all memory endpoints).
 
 ### PUT `/api/guilds/{gid}/memory`
 
-**Tier: manager.** Body `{"requested_by": "<uid>", "enabled": true|false}` → `{"enabled": …}`. `400 {"error": "invalid enabled"}` unless `enabled` is a JSON boolean.
+**Tier: manager.** Body `{"requested_by": "<uid>"}` plus `"enabled": true|false`, `"listening": true|false` or both → `{"enabled": …, "listening": …}` (the state after the change). `400 {"error": "invalid enabled"}` / `{"error": "invalid listening"}` if a given key isn't a JSON boolean, `invalid enabled` also if neither is given.
 
 ### POST `/api/guilds/{gid}/memory/notes`
 
@@ -787,7 +788,7 @@ Query: `requested_by` (required, see the manager tier), `period` = `week` | `mon
 
 ### PATCH `/api/guilds/{gid}/memory/notes/{nid}`
 
-**Tier: manager.** Body `{"requested_by": "<uid>", "text": "…"}` → the note object; it now has `source: "mod"` and `by` = the requester. `404 {"error": "unknown note"}`, `400` for a non-integer `{nid}` (`invalid note id`) or an unusable text.
+**Tier: manager.** Body `{"requested_by": "<uid>", "text": "…"}` → the note object; it now has `source: "mod"` and `by` = the requester, and keeps the `channel` of an overheard note. `404 {"error": "unknown note"}`, `400` for a non-integer `{nid}` (`invalid note id`) or an unusable text.
 
 ### DELETE `/api/guilds/{gid}/memory/notes/{nid}`
 

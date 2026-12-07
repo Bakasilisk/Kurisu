@@ -379,8 +379,18 @@ class WebAPI(commands.Cog):
             "about": self._user_json(guild, note["about"]) if note["about"] is not None else None,
             "by": self._user_json(guild, note["by"]),
             "source": note["source"],
+            "channel": self._channel_ref(guild, note.get("channel")),
             "ts": self._iso_or_none(note["ts"]),
         }
+
+    @staticmethod
+    def _channel_ref(guild, channel_id) -> dict | None:
+        """Where an overheard note comes from; the name is None once the
+        channel is gone."""
+        if channel_id is None:
+            return None
+        channel = guild.get_channel(channel_id)
+        return {"id": str(channel_id), "name": getattr(channel, "name", None)}
 
     @staticmethod
     def _iso_or_none(ts) -> str | None:
@@ -1273,6 +1283,7 @@ class WebAPI(commands.Cog):
         state = cog.memory_state(guild.id)
         return web.json_response({
             "enabled": state["enabled"],
+            "listening": state["listen"],
             "note_limit": cog.NOTE_CHAR_LIMIT,
             "notes": [self._note_json(guild, n) for n in state["notes"]],
         })
@@ -1284,13 +1295,22 @@ class WebAPI(commands.Cog):
         guild, uid, err = await self._manager_or_error(request, body)
         if err:
             return err
-        if not isinstance(body.get("enabled"), bool):
-            return web.json_response({"error": "invalid enabled"}, status=400)
         cog, err = self._chat_cog()
         if err:
             return err
-        cog.mod_set_memory(guild.id, uid, body["enabled"], via="web")
-        return web.json_response({"enabled": body["enabled"]})
+        # Either switch or both; a key that is given must be a boolean, and
+        # nothing is applied until all of them are.
+        setters = {"enabled": cog.mod_set_memory, "listening": cog.mod_set_listen}
+        given = [key for key in setters if key in body]
+        if not given:
+            return web.json_response({"error": "invalid enabled"}, status=400)
+        for key in given:
+            if not isinstance(body[key], bool):
+                return web.json_response({"error": f"invalid {key}"}, status=400)
+        for key in given:
+            setters[key](guild.id, uid, body[key], via="web")
+        state = cog.memory_state(guild.id)
+        return web.json_response({"enabled": state["enabled"], "listening": state["listen"]})
 
     async def _handle_note_add(self, request: web.Request):
         body, err = await self._json_body(request)
