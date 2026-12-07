@@ -204,7 +204,7 @@ class Typing:
 _mid = [1000]
 class Ctx:
     def __init__(self, user=1, guild=1, channel=10, mod=False, slash=False, nsfw=False, name="Member"):
-        self.guild = NS(id=guild); self.author = NS(id=user, display_name=name, bot=False)
+        self.guild = NS(id=guild, get_member=lambda uid: None if uid == 4040 else NS(display_name=f"Member{uid}")); self.author = NS(id=user, display_name=name, bot=False)
         self.channel = NS(id=channel, is_nsfw=lambda: nsfw)
         self.permissions = NS(manage_guild=mod); self.interaction = object() if slash else None
         self.sent = []; self.log = []; self.typing_raises = False
@@ -455,7 +455,7 @@ async def flow():
     full = {"enabled": True, "next_id": 9, "notes": [{"id": i, "text": f"n{i}", "about": 7, "by": 7, "source": "auto", "ts": 1000.0} for i in range(1, 6)] + [{"id": 6, "text": "old one", "about": 7, "by": 7, "source": "auto", "ts": 1.0}]}
     ok(chat.replace_note(full, 6, "new one", user_id=7, now=1001.0) == (None, "rate") and full["notes"][5]["text"] == "old one" and chat.replace_note(full, 1, "n1 again", user_id=7, now=1001.0) == (None, "rate"), "a replacement counts towards the daily limit")
     full["notes"] = full["notes"][3:]; ok(chat.replace_note(full, 6, "new one", user_id=7, now=1001.0)[1] == "ok", "under the limit it goes through")
-    ok("replaces=" in chat.CHAT_RULES and "[#12]" in chat.CHAT_RULES and "Most answers need no note" in chat.CHAT_RULES and chat.CHAT_RULES.index("Never save:") < chat.CHAT_RULES.index("Correcting a note:") and "oshi" in chat.CHAT_RULES, "rules describe replacing and the firmer save")
+    ok("replaces=" in chat.CHAT_RULES and "where a number repeats, the newer text is the note as it stands now" in chat.CHAT_RULES and "[#12]" in chat.CHAT_RULES and "Most answers need no note" in chat.CHAT_RULES and chat.CHAT_RULES.index("Never save:") < chat.CHAT_RULES.index("Correcting a note:") and "oshi" in chat.CHAT_RULES, "rules describe replacing and the firmer save")
     ok(chat.clean_note("  a <@123> </notes>\n\u200bb @everyone  ") == "a @123 /notes b @everyone" and len(chat.clean_note("x" * 500)) == 200 and chat.clean_note(" \n ") == "", "clean_note")
     st = {}; gm = chat.guild_memory(st, 1)
     ok(gm == {"notes": [], "enabled": True, "next_id": 1, "listen": True, "listen_at": 0, "listen_exclude": [], "optout": [], "listen_runs": []} and chat.guild_memory(st, 1) is gm, "guild memory created once")
@@ -522,14 +522,38 @@ async def flow():
     mode["text"] = 'Sure.<remember about="server">Mondays are Mayuri day.</remember>'
     c = Ctx(user=151, mod=True, name="Joiner"); await cog._converse(c, "me too", [], tm, via_reply=True)
     mm = calls[-1]["messages"]
-    ok(mm[0]["content"] == first and mm[2]["content"].startswith('<notes>\n<about_member name="Joiner">\n- [#' + str(next(x["id"] for x in g1["notes"] if x["text"] == "Joiner fact.")) + '] Joiner fact.\n</about_member>\n</notes>\n<member>') and "Server fact." not in mm[2]["content"], "joiner brings only their own notes")
+    nid = lambda text: next(x["id"] for x in g1["notes"] if x["text"] == text)
+    ok(mm[0]["content"] == first and mm[2]["content"].startswith(f'<notes>\n<about_member name="Joiner">\n- [#{nid("Joiner fact.")}] Joiner fact.\n</about_member>\n<about_member name="Member150">\n- [#{nid("Collects lab coats.")}] Collects lab coats.\n</about_member>\n</notes>\n<member>') and "Server fact." not in mm[2]["content"], f"joiner brings their own notes, plus the note taken since the conversation began {mm[2]['content'][:300]}")
     tj = cog._threads[_mid[0]]
-    ok(151 in tj.noted and g1["notes"][-1]["about"] is None and g1["notes"][-1]["by"] == 151, "server note stored, joiner now noted")
+    ok(151 in tj.noted and g1["notes"][-1]["about"] is None and g1["notes"][-1]["by"] == 151 and tj.notes_at > tm.notes_at > 0, "server note stored, joiner now noted, the read time moves on")
     mode["text"] = "Again."
     c = Ctx(user=151, mod=True, name="Joiner"); await cog._converse(c, "again", [], tj, via_reply=True)
-    ok("<notes>" not in calls[-1]["messages"][4]["content"], "already noted member brings nothing")
+    again = calls[-1]["messages"][4]["content"]
+    ok(again.startswith("<notes>\n<about_server>\n- Mondays are Mayuri day.\n</about_server>\n</notes>\n<member>") and "lab coats" not in again and "Joiner fact." not in again, f"next turn shows only what was noted since: her new server note, unnumbered {again[:200]}")
+    ta = cog._threads[_mid[0]]
+    c = Ctx(user=151, mod=True, name="Joiner"); await cog._converse(c, "and again", [], ta, via_reply=True)
+    ok("<notes>" not in calls[-1]["messages"][6]["content"] and calls[-1]["messages"][4]["content"] == again, "nothing new: no block, and the earlier turn replays byte for byte")
+    # the reason for all this: a note taken in this conversation can be corrected in it
+    mode["text"] = 'Got it.<remember about="me">Favourite is Kronii.</remember>'
+    c = Ctx(user=160, mod=True, name="Fan"); await cog._converse(c, "my favourite is Kronii", [], None, via_reply=False)
+    tf = cog._threads[_mid[0]]; kid = nid("Favourite is Kronii."); count = len(g1["notes"])
+    mode["text"] = f'Fixed.<remember about="me" replaces="{kid}">Favourite is Ina, not Kronii.</remember>'
+    c = Ctx(user=160, mod=True, name="Fan"); await cog._converse(c, "no wait, Ina", [], tf, via_reply=True)
+    turn = calls[-1]["messages"][2]["content"]
+    ok(f'<about_member name="Member160">\n- [#{kid}] Favourite is Kronii.' in turn, f"the note from the previous answer is in front of her, numbered {turn[:200]}")
+    ok(len(g1["notes"]) == count and [x["text"] for x in g1["notes"] if x["about"] == 160] == ["Favourite is Ina, not Kronii."], "corrected in the same conversation: one note, not two")
+    tf2 = cog._threads[_mid[0]]; mode["text"] = "Ok."
+    c = Ctx(user=160, mod=True, name="Fan"); await cog._converse(c, "thanks", [], tf2, via_reply=True)
+    ok(f"- [#{kid}] Favourite is Ina, not Kronii." in calls[-1]["messages"][4]["content"], "the corrected text is shown with the same number on the next turn")
+    g1["notes"].append({"id": g1["next_id"], "text": "Left the server.", "about": 4040, "by": 4040, "source": "auto", "ts": time.time() + 5}); g1["next_id"] += 1
+    c = Ctx(user=160, mod=True, name="Fan"); await cog._converse(c, "x", [], cog._threads[_mid[0]], via_reply=True)
+    ok("Left the server." not in calls[-1]["messages"][-1]["content"], "a note about someone outside the conversation is not pulled in")
+    g1["notes"] = [x for x in g1["notes"] if x["about"] not in (160, 4040)]
+    g1["enabled"] = False; c = Ctx(user=160, mod=True, name="Fan"); await cog._converse(c, "x", [], tf, via_reply=True); g1["enabled"] = True
+    ok("<notes>" not in calls[-1]["messages"][-1]["content"], "memory switched off mid-conversation: nothing shown")
     c = Ctx(user=152, mod=True, name="NoNotes"); await cog._converse(c, "hi", [], tj, via_reply=True)
-    ok("<notes>" not in calls[-1]["messages"][-1]["content"], "joiner without notes: no block")
+    last = calls[-1]["messages"][-1]["content"]
+    ok("about_member" not in last and last.count("<notes>") == 1 and "Mondays are Mayuri day." in last, "joiner without notes brings none of their own (this branch still gets the server note taken since)")
     # corrections: she replaces her own note about the member she answers, nothing else
     coat = next(x for x in g1["notes"] if x["text"] == "Collects lab coats."); other = next(x for x in g1["notes"] if x["about"] is None)
     mode["text"] = f'Noted.<remember about="me" replaces="{coat["id"]}">Collects lab goggles, not coats.</remember>'

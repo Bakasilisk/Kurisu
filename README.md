@@ -506,6 +506,8 @@ message. A note filed under the server can still mention someone, or be nonsense
 talked her into. She may also correct herself: when a member contradicts a note about them ("my favourite is
 Ina, not Kronii"), she replaces that note instead of adding a second one. The code allows this
 only for a note she wrote herself about the member she is answering; the note keeps its number,
+and a note she took earlier in the same conversation is shown to her again with the next
+message, so "no wait, Ina" as a reply corrects it too;
 and a replacement counts towards the daily limit like a new note. A mod's note, a server note
 or one about someone else is never replaced: next to a mod's note she can only add a second,
 possibly contradicting one, which a mod then has to tidy up. What she replaces a note with is
