@@ -591,8 +591,10 @@ class ListenResult(pydantic.BaseModel):
 
 def listen_channel_ok(channel, guild, excluded) -> bool:
     """Whether she may listen in `channel`: a plain text channel (no thread,
-    no voice chat) that @everyone can see and read, not age-restricted, not
-    excluded by a mod, and readable by her."""
+    no voice chat) that @everyone can see, not age-restricted, not excluded
+    by a mod, and whose history she can read. @everyone needs only to see it:
+    servers that gate behind a verified role often deny @everyone the history
+    of every channel, which would leave nothing public at all."""
     if getattr(channel, "type", None) is not discord.ChannelType.text:
         return False
     # A server that is age-restricted as a whole has no flag on its channels.
@@ -600,13 +602,12 @@ def listen_channel_ok(channel, guild, excluded) -> bool:
         return False
     if channel.id in excluded or llm.channel_is_nsfw(channel):
         return False
-    for who in (guild.default_role, guild.me):
-        if who is None:
-            return False
-        perms = channel.permissions_for(who)
-        if not (perms.view_channel and perms.read_message_history):
-            return False
-    return True
+    if guild.default_role is None or guild.me is None:
+        return False
+    if not channel.permissions_for(guild.default_role).view_channel:
+        return False
+    mine = channel.permissions_for(guild.me)
+    return mine.view_channel and mine.read_message_history
 
 
 def build_listen_transcript(channels, optout, limit: int = LISTEN_TRANSCRIPT_CHARS) -> tuple[str, dict, dict]:
@@ -943,7 +944,9 @@ class Chat(commands.Cog):
     async def _listen_loop(self):
         for guild in list(self.bot.guilds):
             try:
-                await self._listen_once(guild)
+                outcome = await self._listen_once(guild)
+                if outcome != "ok":
+                    logger.debug("Chat: no listening run in guild %s (%s)", guild.id, outcome)
             except Exception:
                 # One guild's trouble must not stop the others, or the loop.
                 logger.exception("Chat: listening failed in guild %s", guild.id)

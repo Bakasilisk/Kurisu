@@ -520,7 +520,7 @@ at most once every 6 hours per server, and only if at least 20 messages were wri
 eligible channels since the last run (and enough of them fall into the last 6 hours), she reads
 the newest messages (up to 100 each, text only, a member's repeated identical messages only once) of the public channels that were active, busiest
 first, up to 10 channels and about 60,000 characters in all, and may keep up to 2 notes from them, under the same rules and the same daily
-limit per member as above. "Public" means a text channel `@everyone` can see and read; she never
+limit per member as above. "Public" means a text channel `@everyone` can see (reading its history is only required of her, so a server that hides history from unverified members still counts); she never
 listens in age-restricted or private channels (or anywhere on a server that is age-restricted
 as a whole), threads or voice-channel chats, nor in a channel a mod excluded. Each run sends that stretch of chat, plus the notes she already has about the
 people in it, to the Anthropic API — messages from members who never talked to her included.
