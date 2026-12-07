@@ -842,6 +842,8 @@ class Chat(commands.Cog):
         # guild id -> {channel id: messages since the last listening run}.
         # Counts only, in memory; a restart starts them over.
         self._heard: dict[int, dict[int, int]] = {}
+        # guild id -> what the last listening tick returned, for the log.
+        self._listen_outcome: dict[int, str] = {}
 
     async def cog_load(self):
         # Started here, not in __init__: a loop needs the running event loop.
@@ -945,8 +947,11 @@ class Chat(commands.Cog):
         for guild in list(self.bot.guilds):
             try:
                 outcome = await self._listen_once(guild)
-                if outcome != "ok":
-                    logger.debug("Chat: no listening run in guild %s (%s)", guild.id, outcome)
+                # Only a change is logged: a guild that stays "quiet" for
+                # days (as one did, unnoticed) shows up once, not every tick.
+                if outcome != "ok" and self._listen_outcome.get(guild.id) != outcome:
+                    logger.info("Chat: no listening run in guild %s (%s)", guild.id, outcome)
+                self._listen_outcome[guild.id] = outcome
             except Exception:
                 # One guild's trouble must not stop the others, or the loop.
                 logger.exception("Chat: listening failed in guild %s", guild.id)
