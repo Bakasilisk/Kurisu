@@ -49,7 +49,7 @@ The economy sinks (`slots`) are prefix-only and public, matching the rest of the
 cog. The other cogs are prefix-only.
 
 Wherever a table lists a permission, the bot owner account can also run the command —
-except verification, cerberus, and `feature`, which check the permission strictly. A bare
+except verification and `feature`, which check the permission strictly. A bare
 group command falls back to something sensible: help for `.cog`/`.feature`/`.ticket`,
 status for `.modlog`/`.palantir`/`.ticket channel`, the server overview for `.stats`; under
 `/` these are explicit subcommands (`/cog help`, `/modlog show`, …).
@@ -252,7 +252,7 @@ locked until a mod runs `.cerberus unlock`. Every channel's exact pre-lockdown p
 state is snapshotted first and restored exactly on lift; lockdown state is persisted, so a
 restart mid-lockdown resumes correctly.
 
-All cerberus commands require `Manage Server`:
+All cerberus commands require `Manage Server` (or the bot owner):
 
 | Command | Does |
 |---|---|

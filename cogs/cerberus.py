@@ -13,7 +13,7 @@ from typing import Literal, NamedTuple
 import discord
 from discord.ext import commands, tasks
 
-from .management import cog_enabled
+from .management import cog_enabled, has_permissions_or_owner
 from .moderation import restore_overwrite, snapshot_overwrite
 from .storage import backfill_defaults, data_path, load_json, save_json_atomic
 
@@ -1133,7 +1133,9 @@ class Cerberus(commands.Cog):
         await self.bot.wait_until_ready()
 
     async def cog_command_error(self, ctx, error):
-        if isinstance(error, commands.MissingPermissions):
+        # has_permissions_or_owner is a check_any, so a member without rights gets
+        # CheckAnyFailure rather than MissingPermissions.
+        if isinstance(error, (commands.CheckAnyFailure, commands.MissingPermissions)):
             await ctx.reply("You don't have permission to do that. Security settings are off-limits.")
         elif isinstance(error, commands.ChannelNotFound):
             await ctx.reply("I couldn't find that channel. Try a mention or ID.")
@@ -1221,7 +1223,7 @@ class Cerberus(commands.Cog):
         return "Protected roles: " + (", ".join(r.mention for r in roles) if roles else "None")
 
     @commands.group(invoke_without_command=True, case_insensitive=True)
-    @commands.has_permissions(manage_guild=True)
+    @has_permissions_or_owner(manage_guild=True)
     @commands.guild_only()
     async def cerberus(self, ctx):
         """Show the current cerberus configuration and status."""
@@ -1229,7 +1231,7 @@ class Cerberus(commands.Cog):
         await ctx.reply(embed=await self._status_embed(ctx, guild_conf))
 
     @cerberus.command(name="status")
-    @commands.has_permissions(manage_guild=True)
+    @has_permissions_or_owner(manage_guild=True)
     @commands.guild_only()
     async def cerberus_status(self, ctx):
         """Show the current cerberus configuration and status."""
@@ -1237,7 +1239,7 @@ class Cerberus(commands.Cog):
         await ctx.reply(embed=await self._status_embed(ctx, guild_conf))
 
     @cerberus.command(name="mode")
-    @commands.has_permissions(manage_guild=True)
+    @has_permissions_or_owner(manage_guild=True)
     @commands.guild_only()
     async def cerberus_mode(self, ctx, mode: str):
         """Set cerberus's mode: shadow (detect + alert only) or active (also take action)."""
@@ -1251,7 +1253,7 @@ class Cerberus(commands.Cog):
         await ctx.reply(f"🐕 Cerberus mode set to **{mode}**.")
 
     @cerberus.command(name="setlog")
-    @commands.has_permissions(manage_guild=True)
+    @has_permissions_or_owner(manage_guild=True)
     @commands.guild_only()
     async def cerberus_setlog(self, ctx, channel: discord.TextChannel):
         """Set the channel cerberus alerts are posted to."""
@@ -1261,7 +1263,7 @@ class Cerberus(commands.Cog):
         await ctx.reply(f"🐕 Cerberus alerts will be sent to {channel.mention}.")
 
     @cerberus.command(name="assess")
-    @commands.has_permissions(manage_guild=True)
+    @has_permissions_or_owner(manage_guild=True)
     @commands.guild_only()
     async def cerberus_assess(self, ctx, state: typing.Optional[str] = None):
         """Toggle the advisory Claude second opinion on detection alerts (on/off)."""
@@ -1288,7 +1290,7 @@ class Cerberus(commands.Cog):
         await ctx.reply(reply)
 
     @cerberus.group(name="exempt", invoke_without_command=True, case_insensitive=True)
-    @commands.has_permissions(manage_guild=True)
+    @has_permissions_or_owner(manage_guild=True)
     @commands.guild_only()
     async def cerberus_exempt(self, ctx):
         """Show cerberus's current exemption list."""
@@ -1296,7 +1298,7 @@ class Cerberus(commands.Cog):
         await ctx.reply(embed=await self._exemptions_embed(ctx, guild_conf))
 
     @cerberus_exempt.command(name="add")
-    @commands.has_permissions(manage_guild=True)
+    @has_permissions_or_owner(manage_guild=True)
     @commands.guild_only()
     async def cerberus_exempt_add(
         self, ctx, target: typing.Union[discord.Role, discord.Member]
@@ -1316,7 +1318,7 @@ class Cerberus(commands.Cog):
         await ctx.reply(f"✅ {kind} {target.mention} is now exempt from cerberus checks.")
 
     @cerberus_exempt.command(name="remove")
-    @commands.has_permissions(manage_guild=True)
+    @has_permissions_or_owner(manage_guild=True)
     @commands.guild_only()
     async def cerberus_exempt_remove(
         self, ctx, target: typing.Union[discord.Role, discord.Member]
@@ -1339,7 +1341,7 @@ class Cerberus(commands.Cog):
             await ctx.reply(f"{target.mention} wasn't exempt to begin with.")
 
     @cerberus_exempt.command(name="list")
-    @commands.has_permissions(manage_guild=True)
+    @has_permissions_or_owner(manage_guild=True)
     @commands.guild_only()
     async def cerberus_exempt_list(self, ctx):
         """List cerberus's current exemptions."""
@@ -1347,7 +1349,7 @@ class Cerberus(commands.Cog):
         await ctx.reply(embed=await self._exemptions_embed(ctx, guild_conf))
 
     @cerberus.group(name="protectedrole", invoke_without_command=True, case_insensitive=True)
-    @commands.has_permissions(manage_guild=True)
+    @has_permissions_or_owner(manage_guild=True)
     @commands.guild_only()
     async def cerberus_protectedrole(self, ctx):
         """Show the roles exempt from cerberus lockdowns."""
@@ -1355,7 +1357,7 @@ class Cerberus(commands.Cog):
         await ctx.reply(await self._protected_roles_reply(ctx, guild_conf))
 
     @cerberus_protectedrole.command(name="add")
-    @commands.has_permissions(manage_guild=True)
+    @has_permissions_or_owner(manage_guild=True)
     @commands.guild_only()
     async def cerberus_protectedrole_add(self, ctx, role: discord.Role):
         """Exempt a role from cerberus lockdowns (it keeps send permission)."""
@@ -1366,7 +1368,7 @@ class Cerberus(commands.Cog):
         await ctx.reply(f"🛡️ {role.mention} is now protected from cerberus lockdowns.")
 
     @cerberus_protectedrole.command(name="remove")
-    @commands.has_permissions(manage_guild=True)
+    @has_permissions_or_owner(manage_guild=True)
     @commands.guild_only()
     async def cerberus_protectedrole_remove(self, ctx, role: discord.Role):
         """Remove a role's protection from cerberus lockdowns."""
@@ -1379,7 +1381,7 @@ class Cerberus(commands.Cog):
             await ctx.reply(f"{role.mention} wasn't protected in the first place.")
 
     @cerberus_protectedrole.command(name="list")
-    @commands.has_permissions(manage_guild=True)
+    @has_permissions_or_owner(manage_guild=True)
     @commands.guild_only()
     async def cerberus_protectedrole_list(self, ctx):
         """List the roles exempt from cerberus lockdowns."""
@@ -1387,7 +1389,7 @@ class Cerberus(commands.Cog):
         await ctx.reply(await self._protected_roles_reply(ctx, guild_conf))
 
     @cerberus.command(name="unlock")
-    @commands.has_permissions(manage_guild=True)
+    @has_permissions_or_owner(manage_guild=True)
     @commands.guild_only()
     async def cerberus_unlock(self, ctx):
         """Manually end an active cerberus lockdown."""
