@@ -14,7 +14,7 @@ from aiohttp import web
 from discord.ext import commands
 
 from .management import rank_of
-from .storage import data_path, load_json
+from .storage import data_path, load_json, save_json_atomic
 
 logger = logging.getLogger(__name__)
 
@@ -84,8 +84,18 @@ _HEALTH_JSON_FILES = (
     "economy.json", "cerberus.json", "verification.json",
     "management.json", "palantir.json", "palantir_messages.json",
     "reminders.json", "tickets.json", "llm_usage.json", "llm_stats.json",
-    "chat_memory.json",
+    "chat_memory.json", "prompt_evals.json",
 )
+
+# The prompt checks' last result (evals/runner.py's run(), as it returned it)
+# and when the last run ended, so the dashboard still shows it and the
+# cooldown still holds after a restart: {"last": result | null, "attempt":
+# {"finished", "requests", "stopped"} | null}. Written only here.
+EVALS_FILE = data_path("prompt_evals.json")
+# A check run sends up to about a hundred paid requests: at most one at a
+# time, and the next only this long after one finished.
+EVALS_COOLDOWN_SECONDS = 10 * 60
+EVALS_MAX_RUNS = 5
 
 
 def _day_str(dt: datetime) -> str:
@@ -151,6 +161,18 @@ class WebAPI(commands.Cog):
         self._listen_tasks: set[asyncio.Task] = set()
         # Reviews of the notes started over the web, held for the same reason.
         self._tidy_tasks: set[asyncio.Task] = set()
+        # The prompt checks (GET/POST /api/evals): the run in progress (this
+        # cog's own, cancelled on unload), its progress and the requests it
+        # has sent, the last result, and when the last run ended (also one
+        # cut short, which has no result).
+        self._evals_task: asyncio.Task | None = None
+        self._evals_progress: dict | None = None
+        self._evals_sent = 0
+        saved = load_json(EVALS_FILE)
+        saved = saved if isinstance(saved, dict) else {}
+        last, attempt = saved.get("last"), saved.get("attempt")
+        self._evals_last: dict | None = last if isinstance(last, dict) and last else None
+        self._evals_attempt: dict | None = attempt if isinstance(attempt, dict) and attempt else None
 
         self.app = web.Application(middlewares=[self._auth_middleware])
         r = self.app.router
@@ -195,6 +217,8 @@ class WebAPI(commands.Cog):
         r.add_get("/api/guilds/{gid}/memory/tidy", self._handle_tidy_status)
         r.add_post("/api/guilds/{gid}/memory/tidy", self._handle_tidy_start)
         r.add_post("/api/guilds/{gid}/memory/tidy/{key}", self._handle_tidy_action)
+        r.add_get("/api/evals", self._handle_evals_status)
+        r.add_post("/api/evals", self._handle_evals_start)
 
     # --- Lifecycle ------------------------------------------------------
 
@@ -212,6 +236,12 @@ class WebAPI(commands.Cog):
         logger.info("webapi: listening on %s:%s", self._host, self._port)
 
     async def cog_unload(self):
+        if self._evals_running():
+            # Saved before the cancel and before a new instance reads the
+            # file: requests already sent were paid for, so the cooldown holds.
+            if self._evals_sent:
+                self._evals_stamp(self._evals_sent)
+            self._evals_task.cancel()
         if self._runner is not None:
             await self._runner.cleanup()
         if self._db is not None:
@@ -1288,6 +1318,145 @@ class WebAPI(commands.Cog):
             guild = self.bot.get_guild(gid) if gid is not None else None
             row["guild"] = self._guild_json(guild) if guild is not None else None
         return web.json_response(report)
+
+    # --- Owner tier: prompt checks ----------------------------------------------
+    # evals/runner.py sends Kurisu's memory prompts to Claude with invented
+    # cases and judges the answers with the live code. Bot-wide like
+    # /api/health, not per guild, and like it enforced by the frontend. Every
+    # run costs money, so there is one at a time and a cooldown after it.
+
+    @staticmethod
+    def _evals_modules():
+        """(evals.runner, cogs.llm), or None if they can't be imported (the
+        Anthropic SDK is missing). Imported here, like _llm_report, so this
+        cog loads without them; like cogs/llm.py, evals/runner.py is not
+        reloaded by `.cog reload webapi` (a change needs a restart). The
+        case file is read on every request."""
+        try:
+            from evals import runner
+            from . import llm
+        except Exception:
+            logger.warning("webapi: the prompt checks are unavailable", exc_info=True)
+            return None
+        return runner, llm
+
+    def _evals_cases(self):
+        """(runner, llm, cases, None), or (None, None, None, 503 response)."""
+        modules = self._evals_modules()
+        if modules is None:
+            return None, None, None, web.json_response({"error": "evals unavailable"}, status=503)
+        runner, llm = modules
+        try:
+            cases = runner.load_cases()
+        except Exception:
+            # Any failure, not only the CaseError a malformed file is meant to give.
+            logger.warning("webapi: the prompt checks' case file can't be used", exc_info=True)
+            return None, None, None, web.json_response({"error": "evals unavailable"}, status=503)
+        return runner, llm, cases, None
+
+    def _evals_running(self) -> bool:
+        return self._evals_task is not None and not self._evals_task.done()
+
+    def _evals_save(self) -> None:
+        try:
+            save_json_atomic(EVALS_FILE, {"last": self._evals_last, "attempt": self._evals_attempt})
+        except OSError:
+            logger.exception("webapi: could not save the prompt checks' result")
+
+    def _evals_stamp(self, requests: int, stopped=None, finished: str | None = None) -> None:
+        """Record (and save) that a run ended now, or at `finished`, having
+        sent `requests`; what the cooldown counts from."""
+        if finished is None:
+            finished = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+        self._evals_attempt = {"finished": finished, "requests": requests, "stopped": stopped}
+        self._evals_save()
+
+    def _evals_retry_after(self, runner) -> int:
+        """Seconds until the cooldown after the last run allows the next; 0
+        now. A run that stopped early (no key, the API down) or sent no
+        request at all (cases that could not be built) starts none; one cut
+        short by an unload or an error after sending requests does."""
+        attempt = self._evals_attempt
+        if attempt is None or attempt.get("stopped") or not attempt.get("requests"):
+            return 0
+        return runner.retry_seconds(attempt.get("finished"), EVALS_COOLDOWN_SECONDS)
+
+    async def _handle_evals_status(self, request: web.Request):
+        runner, llm, cases, err = self._evals_cases()
+        if err:
+            return err
+        running = self._evals_running()
+        wait = 0 if running else self._evals_retry_after(runner)
+        return web.json_response({
+            "state": "running" if running else "idle",
+            "ready": llm.configured(),
+            "cases": len(cases),
+            "kinds": runner.kind_counts(cases),
+            "requests": runner.max_requests(cases, runner.DEFAULT_RUNS),
+            "progress": dict(self._evals_progress) if running and self._evals_progress else None,
+            "last": self._evals_last,
+            "retry_after": wait or None,
+        })
+
+    async def _handle_evals_start(self, request: web.Request):
+        """Start a run of the prompt checks. It takes many minutes, so it
+        runs as a task and the GET above is polled. The body is optional."""
+        body = {}
+        if request.body_exists:
+            body, err = await self._json_body(request)
+            if err:
+                return err
+        runs = body.get("runs", 3)
+        if not isinstance(runs, int) or isinstance(runs, bool) or not 1 <= runs <= EVALS_MAX_RUNS:
+            return web.json_response({"error": "invalid runs"}, status=400)
+        runner, llm, cases, err = self._evals_cases()
+        if err:
+            return err
+        kinds = body.get("kinds")
+        if kinds is not None and (
+            not isinstance(kinds, list) or not kinds or not all(isinstance(k, str) and k in runner.KINDS for k in kinds)
+        ):
+            return web.json_response({"error": "invalid kinds"}, status=400)
+        selected = runner.select(cases, kinds)
+        if not selected:
+            return web.json_response({"error": "no cases"}, status=400)
+        if self._evals_running():
+            return web.json_response({"error": "busy"}, status=409)
+        if not llm.configured():
+            return web.json_response({"error": "unavailable"}, status=409)
+        wait = self._evals_retry_after(runner)
+        if wait > 0:
+            return web.json_response({"error": "early", "retry_after": wait}, status=409)
+        self._evals_progress = {"done": 0, "total": len(selected) * runs}
+        self._evals_sent = 0
+        self._evals_task = asyncio.create_task(self._evals_run(runner, selected, runs))
+        logger.info("webapi: prompt checks started, %d cases x %d runs", len(selected), runs)
+        return web.json_response({"state": "running"}, status=202)
+
+    async def _evals_run(self, runner, cases, runs: int) -> None:
+        def progress(done, total):
+            self._evals_progress = {"done": done, "total": total}
+
+        def sent(count):
+            self._evals_sent = count
+
+        self._evals_sent = 0
+        # A cancel (cog_unload, which saves the stamp itself) is no Exception
+        # and ends the task here.
+        try:
+            result = await runner.run(cases, runs=runs, progress=progress, on_request=sent)
+        except Exception:
+            logger.exception("webapi: the prompt checks failed")
+            if self._evals_sent and self.bot.get_cog("WebAPI") is self:
+                self._evals_stamp(self._evals_sent)
+            return
+        if self.bot.get_cog("WebAPI") is not self:
+            # Reloaded meanwhile (the unload cancels the run; this is in case
+            # it ended first): the new instance has its own state and file.
+            logger.info("webapi: prompt checks ended after a reload of the cog, result discarded")
+            return
+        self._evals_last = result
+        self._evals_stamp(result["requests"], result["stopped"], result["finished"])
 
     # --- Manager tier: Kurisu's notes -------------------------------------------
     # The only endpoints besides the export start that change anything. Every

@@ -51,6 +51,9 @@ llm_stats.json
 # Chat memory (Kurisu's notes about servers and members)
 chat_memory.json
 
+# Prompt checks: the last result (cogs/webapi.py, GET/POST /api/evals)
+prompt_evals.json
+
 # Stats data
 stats.db
 stats.db-wal

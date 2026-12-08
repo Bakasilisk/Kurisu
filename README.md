@@ -892,6 +892,7 @@ frontend on the same host calls it over localhost.
 | `GET` / `POST /api/guilds/{id}/memory/tidy`, `POST .../memory/tidy/{key}` | Suggestions for tidying up the notes and how the last review went / start a review / apply or dismiss one suggestion, manager-tier |
 | `GET /api/guilds/{id}/llm-usage` | Tokens and estimated cost of the Claude-backed features per day, feature and model (`period`) — manager-tier |
 | `GET /api/llm-usage` | The same across all servers, with a per-server breakdown — bot owner only |
+| `GET` / `POST /api/evals` | The prompt checks (see [Tests](#tests)): cases, whether a run is going on, the last result / start a run (`runs` 1 to 5, optional `kinds`; one at a time, 10 minutes apart, costs money), bot-wide, owner-tier |
 
 Member profiles (`/members/{uid}`) also include the member's economy payday streak alongside
 balance/rank.
@@ -899,7 +900,7 @@ balance/rank.
 A third sensitivity tier, `self`, exists alongside harmless/spicy: `self`-tier data (currently
 just reminders) is scoped to one specific user, not readable by other members or by mods —
 `{uid}` must come from the calling consumer's own authenticated session, never user input. A
-fourth tier, `owner`, covers bot-wide runtime state (currently just `/api/health`): not
+fourth tier, `owner`, covers bot-wide runtime state (currently `/api/health` and `/api/evals`): not
 guild-scoped, and only for the bot owner. Like `self`, it is enforced by the consumer, not the
 bot. The `manager` tier (memory and usage) is the one the bot enforces itself: every call
 carries the acting user's id as `requested_by`, and the bot checks live that this user is the
@@ -927,6 +928,7 @@ manual setup needed:
 | `chat_memory.json` | Kurisu's chat notes about each server and its members (with when a mod last edited one, `edited`, and which mod last entered, edited or approved its text and when, `mod`, kept when she replaces it), the memory and listening settings (excluded channels, opt-outs, and per opted-out member the names they gave, the names a mod added and earlier names the bot saw on them, `optout_names`), a log of her listening runs (numbers only, the last 200 per server), whether a failed automatic run is being retried (`listen_retry`), the last review of her notes with its suggestions (`tidy`) and the suggestions a mod dismissed (`tidy_dismissed`, the last 200) |
 | `llm_usage.json` | Rate-limit state of the Claude-backed features (summary, explain, reminders, wrapped, catchup, chat) |
 | `llm_stats.json` | Daily token totals of the Claude-backed features per server, feature and model, kept 400 days; numbers only, shown as estimated cost in the web dashboard |
+| `prompt_evals.json` | The last result of the prompt checks run from the web dashboard (pass counts, failure reasons with the model's answers to the invented cases, tokens, cost), and when the last run ended (for the cooldown) |
 | `reminders.json` | Pending reminders |
 | `tickets.json` | Ticket channel per server, open/closed tickets with transcripts |
 | `stats.db` | Server statistics (SQLite — the one non-JSON data file) |
@@ -1001,8 +1003,9 @@ archiving is turned on.
 
 ## Tests
 
-`tests/` holds offline checks for the chat cog (answers, notes, listening, tidying up), the usage
-statistics, `/summary`, the name triggers and the web API. They never start the bot: Discord
+`tests/` holds offline checks for the chat cog (answers, notes, listening, tidying up), the
+prompt checks (with canned answers, see below), the usage statistics, `/summary`, the name
+triggers and the web API. They never start the bot: Discord
 objects and Claude's answers are fakes, and the data files are redirected to a temp folder.
 
 ```bash
@@ -1014,6 +1017,40 @@ A check passes if it exits 0 and prints no `FAIL` line. They cover the rules in 
 (what is sent, who a note belongs to, limits, permissions), not how good an answer or a note is.
 They run on every push and pull request through GitHub Actions (`.github/workflows/tests.yml`,
 Python 3.13 with `requirements.txt` installed).
+
+### Prompt checks
+
+What the offline checks can't say, whether Claude behaves as intended with Kurisu's real
+prompts, the prompt checks ("evals") do: `evals/cases.json` holds about 30 invented cases
+(fictional members and chat, never real data) for the four memory prompts: a note at the end of
+an answer (`reply`), notes from overheard chat (`listen`), a review of the notes (`tidy`) and
+the check whether a note names a member who opted out (`names`). `evals/runner.py` sends each
+case the way the live feature builds its request (same prompts, model, effort, token limit and
+answer schema) and judges the answer with the live code that decides what is stored, e.g. "a
+note about the writer mentioning cello", "no note", "notes 1 and 2 merged, nothing deleted",
+"blocked"; where that code would drop a wrong note anyway (a name two members share, a member
+who opted out, a duplicate), also on what the model proposed. Each case runs 3 times; a case
+passes when every run does. They need the API key and
+**cost real money** (up to about a hundred requests per full run, most of them on the priciest
+model), so they never run in `tests/run.py` or in CI; they are started by hand:
+
+```bash
+.venv/bin/python scripts/prompt_eval.py --list               # the cases, nothing sent
+.venv/bin/python scripts/prompt_eval.py --dry                # build every request, nothing sent, no key needed
+.venv/bin/python scripts/prompt_eval.py                      # all cases, 3 runs each; asks before sending
+.venv/bin/python scripts/prompt_eval.py --kind names --runs 1 --yes
+.venv/bin/python scripts/prompt_eval.py --case tidy-contradiction
+```
+
+It prints one line per case (`3/3 ok`, `1/3 FAILED` with the reasons and the model's answer)
+and a summary with tokens and the estimated cost, and exits with 1 when a case failed; stopped
+with Ctrl-C, it still prints what the requests sent so far cost. It is safe next to the running
+bot: it doesn't start the bot, takes the key as `bot.py` does (a line in `.env` wins over an
+exported `ANTHROPIC_API_KEY`) and says which of the two it used, and writes no data file (its usage statistics go to a temporary folder, since the bot rewrites
+`llm_stats.json` from memory, so its requests are not on the usage page). The owner can also
+start a run from kurisu-web's Health page (`POST /api/evals`); those requests appear in the
+usage statistics under "global" as `Evals/reply`, `Evals/listen`, `Evals/tidy` and
+`Evals/names`, and the last result is kept in `prompt_evals.json`.
 
 ## Running as a Background Service (systemd)
 

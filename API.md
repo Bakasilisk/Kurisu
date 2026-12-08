@@ -18,7 +18,7 @@ Every endpoint carries a documented sensitivity tier, `harmless`, `spicy`, `self
 
 `self`-tier data isn't member-readable (not `harmless` — it's not meant for anyone-about-anyone) and isn't mod-readable (not `spicy` — a mod has no special claim to another user's personal data). A consumer must derive `{uid}` exclusively from its own authenticated session (exactly as kurisu-web's `/me` flow does today), **never** from user-supplied input — there is no guild-membership or moderator check that could substitute for that, since these endpoints aren't guild-scoped at all.
 
-`owner`-tier data is bot-wide runtime state (currently just `/health`): it isn't about any guild, so neither a guild's admins nor its members have a claim to it. Like `self`, it isn't guild-scoped, and the consumer gates it — kurisu-web shows it only to a session whose user matched `/meta`'s `owner_id` at login.
+`owner`-tier data is bot-wide runtime state (currently `/health` and the prompt checks, `/evals`): it isn't about any guild, so neither a guild's admins nor its members have a claim to it. Like `self`, it isn't guild-scoped, and the consumer gates it — kurisu-web shows it only to a session whose user matched `/meta`'s `owner_id` at login.
 
 **Today, this tier is documentation and response-shape structure only** — it is *not yet enforced* by the API itself. Enforcement currently happens frontend-side (kurisu-web's own guild-scoping, for `self` its own-session `{uid}` derivation, and for `owner` its session owner check) or is expected to happen server-to-server (a trusted consumer decides who sees what); `cogs/webapi.py` does not itself check a per-user role before answering a request. Treat the tier as a contract for how a future auth layer will gate these endpoints, and as a hard rule for this cog's own design: **a spicy field must never be nested inside a harmless endpoint's response** — e.g. warnings are deliberately not part of `/members/{uid}`, they live solely on the spicy `/warnings` endpoint, so that a future harmless-only auth scope can safely expose `/members/{uid}` wholesale without a field-level allowlist. The same isolation applies to `self` and `owner`: a field of either tier must never be nested inside a response of another tier.
 
@@ -28,7 +28,7 @@ Every endpoint carries a documented sensitivity tier, `harmless`, `spicy`, `self
 | `/activity`, `/quietest`, `/warnings`, `/security`, `/palantir`, `/verification`, `/moderation`, `/features`, `/export`, `/export/download` | spicy |
 | `/users/{uid}/reminders` | self |
 | `/memory`, `/memory/channels/{cid}`, `/memory/optout/{uid}/names`, `/memory/listen`, `/memory/listen/report`, `/memory/tidy`, `/memory/tidy/{key}`, `/memory/notes`, `/memory/notes/{nid}`, `/guilds/{gid}/llm-usage` | manager |
-| `/health`, `/llm-usage` | owner |
+| `/health`, `/llm-usage`, `/evals` | owner |
 
 **`manager` is the one tier the API enforces itself.** These endpoints (and the two export endpoints that take `requested_by`) require the acting user's id and check it live against Discord on every request: the bot owner, or a current member of the guild with Manage Server. A consumer must take that id from its own authenticated session, never from user input. `/llm-usage` (all guilds) is checked the same way against the bot owner alone.
 
@@ -56,6 +56,7 @@ Which cogs' data is surfaced through this API, and which are deliberately left o
 | management | config only (spicy) | `/features` — per-guild `.feature` toggle state, one entry per toggleable cog; global disable state also surfaced |
 | help, webapi | no | infra cogs — nothing persisted worth surfacing |
 | bot / runtime | yes (owner) | `/health` — uptime, gateway latency, per-cog load state, data-file sizes; never file contents |
+| prompt checks (`evals/`) | yes (owner) | `GET`/`POST /evals`: runs Kurisu's memory prompts against Claude with invented cases (`evals/cases.json`) and reports which behaved as intended; the last result is kept in `prompt_evals.json` |
 
 ### Authentication
 
@@ -103,6 +104,9 @@ Errors are JSON objects with a single `error` string:
 | `503` | `{"error": "export unavailable"}` | the `export` cog isn't loaded |
 | `503` | `{"error": "chat unavailable"}` | memory endpoints: the `chat` cog isn't loaded (`/memory/listen`, `/memory/channels/{cid}`, `/memory/tidy`, `/memory/optout/{uid}/names`: or predates the endpoint) |
 | `503` | `{"error": "llm unavailable"}` | llm-usage: the LLM helper can't be imported (Anthropic SDK missing) |
+| `400` | `{"error": "invalid runs"}` / `{"error": "invalid kinds"}` / `{"error": "no cases"}` | `POST /evals`: `runs` isn't an integer from 1 to 5 / `kinds` isn't a non-empty list of `reply`, `listen`, `tidy`, `names` / no case has those kinds |
+| `409` | `{"error": "busy"}` / `{"error": "unavailable"}` / `{"error": "early", "retry_after": <int>}` | `POST /evals`: a run is going on / the bot has no API key / the last run finished less than 10 minutes ago (`retry_after` in seconds) |
+| `503` | `{"error": "evals unavailable"}` | `/evals`: the runner or the LLM helper can't be imported, or `evals/cases.json` can't be read or fails validation |
 
 Note: requesting stats for a **user** the bot doesn't know is *not* an error — see `/members/{uid}` below.
 
@@ -765,7 +769,57 @@ Query: `requested_by` (required, see the manager tier), `period` = `week` | `mon
 ]
 ```
 
-`guild` is `null` for `"global"` and for a guild the bot has left.
+`guild` is `null` for `"global"` and for a guild the bot has left. The prompt checks (`/evals`) count under `"global"` as the features `Evals/reply`, `Evals/listen`, `Evals/tidy` and `Evals/names`.
+
+### GET `/api/evals`
+
+**Tier: owner** (not enforced here, like `/health`; no `requested_by`). The prompt checks: invented cases (`evals/cases.json`, never real data) that send Kurisu's memory requests to Claude exactly as the live features build them (same prompts, model, effort, token limit and answer schema) and judge the answer with the live code that decides what is stored; where that code would drop a wrong note anyway, also on what the model proposed. Four kinds: `reply` (a note she writes at the end of an answer: what the code would store), `listen` (notes from overheard chat), `tidy` (the suggestions a notes review keeps), `names` (whether a note names a member who opted out). Every run costs money.
+
+```json
+{
+  "state": "idle",
+  "ready": true,
+  "cases": 30,
+  "kinds": {"reply": 11, "listen": 8, "tidy": 6, "names": 5},
+  "requests": 99,
+  "progress": null,
+  "last": {
+    "started": "2026-12-08T18:00:00+00:00",
+    "finished": "2026-12-08T18:21:40+00:00",
+    "runs": 3,
+    "cases": [
+      {"id": "reply-self-fact", "kind": "reply", "title": "Reply: a lasting fact about themselves is noted under the writer", "passed": 3, "runs": 3, "failures": []},
+      {"id": "tidy-contradiction", "kind": "tidy", "title": "Tidy: two contradicting notes are merged into the current state", "passed": 2, "runs": 3,
+       "failures": ["run 2: expected a rewrite of notes [1, 2] with 'mountain dew', got delete [1]; expected no delete suggestion, got delete [1]. Answer: {\"suggestions\": [{\"action\": \"delete\", …}]}"]}
+    ],
+    "passed": 29,
+    "total": 30,
+    "requests": 92,
+    "tokens": {"input": 310230, "output": 61200, "cache_read": 0, "cache_write": 0, "searches": 0},
+    "cost": 3.7124,
+    "stopped": null
+  },
+  "retry_after": null
+}
+```
+
+- `state`: `running` while a run is going on, else `idle`. `ready`: whether the bot has an Anthropic API key (without one a run is refused).
+- `cases`, `kinds`: the cases on file, and how many of each kind (kinds without cases are left out).
+- `requests`: the most requests a run with the default 3 runs per case can make: one per case run, plus a names check for a `reply` case with an opted-out member and up to two for such a `listen` case. Most runs make fewer.
+- `progress`: `{"done", "total"}` in case runs (cases × runs) while running, else `null`.
+- `last`: the last finished run, `null` before the first; kept in `prompt_evals.json`, so it survives a restart. `started`/`finished` are ISO 8601 UTC. Per case, `passed` is how many runs passed and `runs` how many were made (fewer only when the run stopped early); `failures` holds one line per failed run, at most 600 characters each: `"run N: <reason>. Answer: <the model's answer, at most 300 characters>"`, `"run N: unusable answer (<why>). Answer: …"`, or `"run N: unavailable (<reason>)"` when a request failed. **The answer is model output from invented chat: untrusted text, to be escaped.** Top-level `passed` counts the cases whose every run passed, `total` the cases; `requests` the requests sent; `tokens` and `cost` (USD, estimated with the same price table as `/llm-usage`, `null` if a model has no price) cover what went through the usage statistics, failed but billed requests included. `stopped` is `null`, or `"no key or the API is down"` when the first three requests all failed and the run stopped there.
+- `retry_after`: seconds until the cooldown (10 minutes after a finished run) allows the next run, `null` when a run may start now or one is running. A run that stopped early, or sent no request at all, starts no cooldown; one cut short by a reload, a restart or an error after it sent requests does, though it leaves no result. When the last run ended is kept in `prompt_evals.json` too.
+- `503 {"error": "evals unavailable"}` if the runner can't be imported or the case file is unusable.
+
+### POST `/api/evals`
+
+**Tier: owner**, like the `GET`. Starts a run in the background and answers `202 {"state": "running"}`; poll the `GET` for progress and the result.
+
+Body (optional; a JSON object, both fields optional): `runs` (integer 1 to 5, default 3), `kinds` (a non-empty list of `reply`, `listen`, `tidy`, `names`; default every kind).
+
+Refused with `400` (`invalid runs`, `invalid kinds`, `no cases`), `409 {"error": "busy"}` while a run is going on, `409 {"error": "unavailable"}` without an API key, `409 {"error": "early", "retry_after": <seconds>}` within the cooldown, `503 {"error": "evals unavailable"}`.
+
+The run belongs to the webapi cog: `.cog reload webapi` or a restart cancels it, and no result of it is kept (only when it ended, for the cooldown). It never touches a guild, a note, `chat_memory.json` or any quota; its requests show up in `/llm-usage` under `"global"` (`Evals/<kind>`). The bot logs the start and the counts (case ids only, never case text or answers); the chat cog's info lines about the run's invented server are left out of the log while it runs. The same checks run from a terminal with `python scripts/prompt_eval.py` (see the README).
 
 ### GET `/api/guilds/{gid}/memory`
 

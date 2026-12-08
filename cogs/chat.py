@@ -1218,6 +1218,23 @@ def build_listen_transcript(channels, optout, limit: int = LISTEN_TRANSCRIPT_CHA
     return "<overheard>\n" + "\n".join(parts) + "\n</overheard>", sources, authors
 
 
+def listen_request(memory: dict, transcript: str, authors: dict) -> dict:
+    """A listening run's request as llm.ask's keyword arguments, without
+    log_name and scope: what is already noted about the server and the
+    stretch's writers (`authors`), then the transcript. The prompt checks
+    (evals/runner.py) send the same."""
+    known, _ = notes_block(candidate_notes(memory, authors), authors)
+    return dict(
+        model=LISTEN_MODEL,
+        system=LISTEN_RULES,
+        content=f"{known}\n\n{transcript}",
+        max_tokens=LISTEN_MAX_TOKENS,
+        effort=LISTEN_EFFORT,
+        schema=ListenResult,
+        timeout=LISTEN_TIMEOUT_SECONDS,
+    )
+
+
 def _fold(text: str) -> str:
     return " ".join(text.split()).casefold()
 
@@ -1506,6 +1523,21 @@ def names_request(note: str, context: str, people) -> str:
     )
 
 
+def names_check_request(note: str, context: str, people) -> dict:
+    """The names check's request (names_request) as llm.ask's keyword
+    arguments, without log_name and scope. The prompt checks
+    (evals/runner.py) send the same."""
+    return dict(
+        model=NAMES_MODEL,
+        system=NAMES_RULES,
+        content=names_request(note, context, people),
+        max_tokens=NAMES_MAX_TOKENS,
+        effort=NAMES_EFFORT,
+        schema=NamesResult,
+        timeout=NAMES_TIMEOUT_SECONDS,
+    )
+
+
 NAMES_DISCLOSURE = (
     "These names are sent to Claude (the Anthropic API) to check my notes against, "
     "and the server's moderators can see them."
@@ -1636,6 +1668,39 @@ def tidy_block(notes, names: dict) -> tuple[str, bool]:
     the size ceiling cut any (the oldest are kept, see _tidy_fit)."""
     kept = _tidy_fit(notes)
     return _group_block(kept, names), len(kept) < len(notes)
+
+
+def tidy_request(notes, names: dict, today: str) -> tuple[dict, dict, bool]:
+    """A review's request as llm.ask's keyword arguments (without log_name
+    and scope), what it shows the model ({note id: (about, text)}, to check
+    the answer against) and whether the size ceiling cut any notes.
+    `today` is the UTC date as "YYYY-MM-DD". The prompt checks
+    (evals/runner.py) send the same."""
+    block, cut = tidy_block(notes, names)
+    # A note line can't be faked by a note's text: that is one line.
+    sent = {n["id"]: (n["about"], n["text"]) for n in notes if f"\n- [#{n['id']} | " in block}
+    request = dict(
+        model=TIDY_MODEL,
+        system=TIDY_RULES,
+        content=f"{block}\n\nToday is {today} (UTC).",
+        max_tokens=TIDY_MAX_TOKENS,
+        effort=TIDY_EFFORT,
+        schema=TidyResult,
+        timeout=TIDY_TIMEOUT_SECONDS,
+    )
+    return request, sent, cut
+
+
+def accept_tidy_as_sent(result: "TidyResult", memory: dict, sent: dict) -> list:
+    """accept_tidy, then only the suggestions whose notes are all still as
+    they were sent (`sent` from tidy_request): a note deleted or changed
+    while the request ran drops what names it. Raises like accept_tidy. The
+    prompt checks (evals/runner.py) use it too."""
+    current = {n["id"]: n for n in memory["notes"]}
+    return [
+        s for s in accept_tidy(result, memory)
+        if all(sent.get(i) == (current[i]["about"], current[i]["text"]) for i in s["note_ids"])
+    ]
 
 
 def accept_tidy(result: "TidyResult", memory: dict) -> list:
@@ -1784,6 +1849,46 @@ def build_messages(turns, user_text: str, image_block: dict | None = None) -> li
         last["content"] = [{"type": "text", "text": last["content"]}]
     last["content"][-1] = {**last["content"][-1], "cache_control": {"type": "ephemeral"}}
     return messages
+
+
+def turn_people(user_id: int, name: str, authors: dict, mentioned: dict) -> dict:
+    """{user id: display name} of everyone a turn's notes are about: the
+    members the message mentions, a first turn's channel context authors
+    ({} on a later turn) and the member asking. Where two give a name, the
+    asker's wins over the context's, both over a mention's. The prompt
+    checks (evals/runner.py) use it too."""
+    people = {**authors, user_id: name}
+    return {**mentioned, **people}
+
+
+def first_turn_notes(memory: dict, people: dict) -> tuple[str, bool]:
+    """A new conversation's <notes> block and whether the size ceiling cut
+    any: the notes about the server and about `people` (turn_people),
+    numbered so that she can replace one. The prompt checks use it too."""
+    return notes_block(candidate_notes(memory, people), people, numbered=True)
+
+
+def compose_turn(lead, member_turn: str) -> str:
+    """A user turn as it is sent and stored: what precedes the member's
+    message (a first turn's <channel_context>, then a <notes> block; an
+    empty one is left out), then the message (format_user_turn)."""
+    return "\n".join([*(part for part in lead if part), member_turn])
+
+
+def chat_request(system, turns, user_text: str, image_block: dict | None = None, *, search: bool) -> dict:
+    """A conversation turn's request as llm.ask's keyword arguments, without
+    log_name and scope: `turns` and the new `user_text` (build_messages),
+    with the web search tool when `search`. The prompt checks
+    (evals/runner.py) send the same."""
+    return dict(
+        model=MODEL,
+        system=system,
+        messages=build_messages(turns, user_text, image_block),
+        max_tokens=CHAT_MAX_TOKENS,
+        effort=CHAT_EFFORT,
+        tools=[CHAT_SEARCH_TOOL] if search else None,
+        timeout=CHAT_SEARCH_TIMEOUT_SECONDS if search else CHAT_TIMEOUT_SECONDS,
+    )
 
 
 def clip_reply(text: str, limit: int = DISCORD_MESSAGE_LIMIT) -> str:
@@ -2219,18 +2324,9 @@ class Chat(commands.Cog):
         result["channels"] = len({channel_id for _, channel_id, _ in sources.values()})
         if len(sources) < min_lines:
             return {**result, "outcome": "quiet"}
-        known, _ = notes_block(candidate_notes(memory, authors), authors)
         try:
             answer = await llm.ask(
-                model=LISTEN_MODEL,
-                system=LISTEN_RULES,
-                content=f"{known}\n\n{transcript}",
-                max_tokens=LISTEN_MAX_TOKENS,
-                effort=LISTEN_EFFORT,
-                schema=ListenResult,
-                timeout=LISTEN_TIMEOUT_SECONDS,
-                log_name="Chat/listen",
-                scope=guild.id,
+                **listen_request(memory, transcript, authors), log_name="Chat/listen", scope=guild.id,
             )
         except llm.LLMUnavailable as e:
             return {**result, "outcome": "failed", "reason": e.reason}
@@ -2509,27 +2605,14 @@ class Chat(commands.Cog):
                 memory = guild_memory(self._memory, guild.id)
                 notes = list(memory["notes"])
                 names = {uid: self._member_name(guild, uid) for uid in {n["about"] for n in notes} - {None}}
-                block, cut = tidy_block(notes, names)
-                # What the model sees, to check its answer against below. A
-                # note line can't be faked by a note's text: that is one line.
-                sent = {n["id"]: (n["about"], n["text"]) for n in notes if f"\n- [#{n['id']} | " in block}
+                # `sent` is what the model sees, to check its answer against below.
+                request, sent, cut = tidy_request(notes, names, time.strftime("%Y-%m-%d", time.gmtime()))
                 if cut:
                     logger.warning(
                         "Chat: notes review in guild %s hit the size ceiling, %d of %d notes sent",
                         guild.id, len(sent), len(notes),
                     )
-                today = time.strftime("%Y-%m-%d", time.gmtime())
-                answer = await llm.ask(
-                    model=TIDY_MODEL,
-                    system=TIDY_RULES,
-                    content=f"{block}\n\nToday is {today} (UTC).",
-                    max_tokens=TIDY_MAX_TOKENS,
-                    effort=TIDY_EFFORT,
-                    schema=TidyResult,
-                    timeout=TIDY_TIMEOUT_SECONDS,
-                    log_name="Chat/tidy",
-                    scope=guild.id,
-                )
+                answer = await llm.ask(**request, log_name="Chat/tidy", scope=guild.id)
             except llm.LLMUnavailable as e:
                 logger.info("Chat: notes review in guild %s failed (%s)", guild.id, e.reason)
             except Exception:
@@ -2548,11 +2631,7 @@ class Chat(commands.Cog):
             outcome = "failed"
             if answer is not None:
                 try:
-                    current = {n["id"]: n for n in memory["notes"]}
-                    suggestions = [
-                        s for s in accept_tidy(answer, memory)
-                        if all(sent.get(i) == (current[i]["about"], current[i]["text"]) for i in s["note_ids"])
-                    ]
+                    suggestions = accept_tidy_as_sent(answer, memory, sent)
                     outcome = "ok"
                 except Exception:
                     logger.exception("Chat: notes review in guild %s gave an unusable answer", guild.id)
@@ -2690,6 +2769,18 @@ class Chat(commands.Cog):
             people.append((uid, unique_names(names)))
         return people
 
+    def _names_sender(self, guild):
+        """How _names_blocked sends its request: llm.ask with this check's
+        log name and the guild as scope, or None without an API key (the
+        literal rule then decides without a request). A method of its own
+        so the prompt checks (evals/runner.py) can send it their own way."""
+        if not llm.configured():
+            return None
+
+        async def send(**request):
+            return await llm.ask(**request, log_name="Chat/names", scope=guild.id)
+        return send
+
     async def _names_blocked(self, guild, memory, text: str, *, subject, context: str) -> bool:
         """Whether a note must not be stored because it names or refers to a
         member who opted out (other than `subject`, whom it is about). The
@@ -2714,7 +2805,8 @@ class Chat(commands.Cog):
             logger.info("Chat: note in guild %s held back (an opted-out member's names are not known yet)", guild.id)
             return True
         hits = names_hits(text, dict(people), subject=subject)
-        if not llm.configured():
+        send = self._names_sender(guild)
+        if send is None:
             return bool(hits)
 
         def now_people():
@@ -2729,17 +2821,7 @@ class Chat(commands.Cog):
             return bool(hits) or bool(names_hits(text, dict(current), subject=subject))
 
         try:
-            answer = await llm.ask(
-                model=NAMES_MODEL,
-                system=NAMES_RULES,
-                content=names_request(text, context, people),
-                max_tokens=NAMES_MAX_TOKENS,
-                effort=NAMES_EFFORT,
-                schema=NamesResult,
-                timeout=NAMES_TIMEOUT_SECONDS,
-                log_name="Chat/names",
-                scope=guild.id,
-            )
+            answer = await send(**names_check_request(text, context, people))
         except llm.LLMUnavailable as e:
             logger.info("Chat: names check in guild %s failed (%s), the literal rule decides", guild.id, e.reason)
             return literal()
@@ -2784,6 +2866,22 @@ class Chat(commands.Cog):
                 continue
             subjects[uid] = member.display_name
         return subjects
+
+    def _member_note_subject(self, guild, name: str, noted, mentioned) -> int | None:
+        """Whom an answer's about="member" note with name="`name`" is about,
+        or None (see resolve_note_subject). Only someone she can see in this
+        conversation: whoever took part in it so far or was mentioned in it
+        (`noted`: askers, repliers, the channel context's authors, members
+        an earlier message mentioned) or this message mentions (`mentioned`).
+        A mention identifies by id; a plain name must also be unique on the
+        whole server. While the member list is incomplete a namesake could
+        go unseen, so then only a mention counts."""
+        known = self._members_known(guild)
+        return resolve_note_subject(
+            name,
+            self._note_subjects(guild, set(noted) | set(mentioned) if known else set(mentioned)),
+            mentioned=set(mentioned), members=self._member_names(guild),
+        )
 
     def _note_plan(
         self, guild_id: int, user_id: int, about: str, text: str, replaces: int | None, subject: int | None,
@@ -3058,20 +3156,18 @@ class Chat(commands.Cog):
                     # A new conversation opens with what the channel was just
                     # talking about. It is part of the stored turn, so every
                     # later request of the conversation starts identically.
-                    people = {user_id: ctx.author.display_name}
                     lead = []  # what precedes the member's message in this turn
-                    context = ""
+                    context, authors = "", {}
                     if parent is None:
                         context, authors = await self._channel_context(ctx)
                         if context:
                             lead.append(context)
-                        people = {**authors, **people}
                     # A member the message mentions comes with their notes,
                     # like one who joins: she needs them in front of her not
                     # to note again what is already noted about them. They
                     # can't be replaced from here: replace_note only takes a
                     # note about the member she is answering.
-                    people = {**mentioned, **people}
+                    people = turn_people(user_id, ctx.author.display_name, authors, mentioned)
                     # Her notes: about the server and everyone taking part when
                     # the conversation starts, about a member joining later
                     # with that member's first message. Read after the last
@@ -3089,7 +3185,7 @@ class Chat(commands.Cog):
                         new_people = {uid: name for uid, name in people.items() if uid not in noted}
                         block = None
                         if parent is None:
-                            block, cut = notes_block(candidate_notes(memory, new_people), new_people, numbered=True)
+                            block, cut = first_turn_notes(memory, new_people)
                         else:
                             # A joiner's notes, and whatever was noted or
                             # changed about the others (or the server) since
@@ -3112,7 +3208,7 @@ class Chat(commands.Cog):
                                 logger.warning("Chat: notes for a conversation in guild %s hit the size ceiling", guild_id)
                             lead.append(block)
                         noted = noted | frozenset(new_people)
-                    user_text = "\n".join([*lead, user_text])
+                    user_text = compose_turn(lead, user_text)
                     turns = parent.turns if parent else ()
                     # One search slot is reserved up front (no await between
                     # the check and record()) and handed back below if she
@@ -3126,13 +3222,7 @@ class Chat(commands.Cog):
                     sources = []
                     try:
                         answer = await llm.ask(
-                            model=MODEL,
-                            system=self._system,
-                            messages=build_messages(turns, user_text, image_block),
-                            max_tokens=CHAT_MAX_TOKENS,
-                            effort=CHAT_EFFORT,
-                            tools=[CHAT_SEARCH_TOOL] if can_search else None,
-                            timeout=CHAT_SEARCH_TIMEOUT_SECONDS if can_search else CHAT_TIMEOUT_SECONDS,
+                            **chat_request(self._system, turns, user_text, image_block, search=can_search),
                             log_name="Chat",
                             scope=guild_id,
                         )
@@ -3175,20 +3265,7 @@ class Chat(commands.Cog):
             if note_text is not None and has_notes:
                 subject = None
                 if note_about == "member":
-                    # Only someone she can see in this conversation: whoever
-                    # took part in it so far or was mentioned in it (`noted`:
-                    # askers, repliers, the channel context's authors, members
-                    # an earlier message mentioned) or this message mentions.
-                    # A mention identifies by id; a plain name must also be
-                    # unique on the whole server.
-                    # While the member list is incomplete a namesake could
-                    # go unseen, so then only a mention counts.
-                    known = self._members_known(ctx.guild)
-                    subject = resolve_note_subject(
-                        note_name,
-                        self._note_subjects(ctx.guild, set(noted) | set(mentioned) if known else set(mentioned)),
-                        mentioned=set(mentioned), members=self._member_names(ctx.guild),
-                    )
+                    subject = self._member_note_subject(ctx.guild, note_name, noted, mentioned)
                 # Checked and stored in the background (the names check may
                 # wait for a request); nothing awaits between sending the
                 # answer and registering its Thread below. The note's time is
