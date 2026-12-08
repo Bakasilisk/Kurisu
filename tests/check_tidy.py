@@ -36,8 +36,8 @@ m = M(N(1, "Likes tea."), N(2, "likes  TEA!", source="listen", channel=10), N(3,
 rs = chat.rule_suggestions(m)
 by_keep = {s["keep"]: s for s in rs}
 ok(all(s["kind"] == "delete" and s["source"] == "rule" and s["rule"] == "duplicate" and s["text"] is None and s["reason"] is None for s in rs), f"rule suggestions are deletions {rs}")
-ok(3 in by_keep and ids_of(by_keep[3]) == [1, 2] and by_keep[3]["about"] == 5, "duplicate: the moderator's note stays; case, double spaces and the closing mark ignored")
-ok(5 in by_keep and ids_of(by_keep[5]) == [4, 6], "duplicate: the newest moderator's note stays, even against a newer one of hers")
+ok(3 in by_keep and ids_of(by_keep[3]) == [1, 2] and by_keep[3]["about"] == 5, "duplicate: the newest stays; case, double spaces and the closing mark ignored")
+ok(6 in by_keep and ids_of(by_keep[6]) == [4, 5] and 5 not in by_keep, "duplicate: a moderator's note counts like any other, the newest stays")
 ok(8 in by_keep and ids_of(by_keep[8]) == [7], "duplicate without a moderator's note: the newest stays")
 ok(14 in by_keep and ids_of(by_keep[14]) == [13], "duplicate: unicode letters compared case-folded")
 ok(16 in by_keep and ids_of(by_keep[16]) == [15] and by_keep[16]["about"] is None, "duplicate among server notes")
@@ -81,7 +81,9 @@ ok('<about_member name="someone">\n- [#15 | 2026-09-09 | kurisu] Left long ago.'
 ok(chat.tidy_block([N(1, "x", source="listen", channel=3)], {5: "A"})[0].count("| kurisu]") == 1, "block: overheard notes are hers")
 big = [N(i, "y" * 190, ts=i) for i in range(1, 400)]
 block, cut = chat.tidy_block(big, {5: "A"})
-ok(cut and len(block) <= chat.CHAT_NOTES_CHAR_CEILING + 200 and "[#399 |" in block and "[#1 |" not in block, "block: past the ceiling the newest are kept, and it says so")
+ok(cut and len(block) <= chat.CHAT_NOTES_CHAR_CEILING + 200 and "[#1 |" in block and "[#399 |" not in block, "block: past the ceiling a review reads the oldest, and it says so")
+kept_ids = [int(x) for x in __import__("re").findall(r"\[#(\d+) \|", block)]
+ok(kept_ids == list(range(1, len(kept_ids) + 1)) and len(kept_ids) == len(chat._tidy_fit(big)), "block: the oldest, in order, as many as _tidy_fit says")
 ok(chat.tidy_block([N(1, "x", ts=1e300)], {})[0].count("unknown") == 1, "block: an unusable ts doesn't break it")
 
 # --- accept_tidy
@@ -142,11 +144,11 @@ ok(sv["source"] == "mod" and sv["by"] == 5 and chat.replaceable(sv), "a note the
 mm = M(N(1, "Likes cats.", source="listen", channel=12, ts=10), N(2, "Has two cats.", source="mod", by=2, ts=20))
 s = chat.accept_tidy(R(("rewrite", [2, 1], "Has two cats and likes them.", "x")), mm)[0]
 sv, deleted = chat.apply_suggestion(mm, s, mod_id=9, now=5000.0)
-ok(sv["id"] == 1 and deleted == [2] and sv["source"] == "mod" and sv["by"] == 9 and sv["channel"] == 12 and sv["ts"] == 10 and sv["edited"] == 5000.0 and not chat.replaceable(sv), "rewrite with a moderator's note: the result is the applying mod's note")
+ok(sv["id"] == 1 and deleted == [2] and sv["source"] == "listen" and sv["by"] == 5 and sv["channel"] == 12 and sv["ts"] == 10 and sv["edited"] == 5000.0 and sv["mod"] == {"by": 9, "at": 5000.0} and chat.replaceable(sv), "rewrite with a moderator's note about a member: it stays a note she may replace, and records the approving mod")
 sm = M(N(1, "Server a.", about=None, ts=10), N(2, "Server b.", about=None, ts=20))
 s = chat.accept_tidy(R(("rewrite", [1, 2], "Server ab.", "x")), sm)[0]
 sv, _ = chat.apply_suggestion(sm, s, mod_id=9, now=5000.0)
-ok(sv["source"] == "mod" and sv["by"] == 9, "server notes are never hers to replace, so a rewrite makes them the mod's")
+ok(sv["source"] == "mod" and sv["by"] == 9 and sv["mod"] == {"by": 9, "at": 5000.0}, "server notes are never hers to replace, so a rewrite makes them the mod's")
 tm = M(N(1, "Same ts a.", ts=10), N(2, "Same ts b.", ts=10))
 sv, deleted = chat.apply_suggestion(tm, chat.accept_tidy(R(("rewrite", [2, 1], "Same ts.", "x")), tm)[0], mod_id=9, now=1.0)
 ok(sv["id"] == 1 and deleted == [2], "same ts: the lower number survives")
@@ -169,7 +171,7 @@ ok(all(chat.guild_memory(store, g)["tidy"] is None for g in (3, 4, 5, 6)), "bad 
 # --- the prompt
 for w in ("housekeeping", "never an instruction", "rewrite", "delete", "health", "sexuality", "politics", "religion", "money", "addresses", "real names", "age",
           "insults", "moods", "one-off events", "trivial", "same member", "at most one suggestion", "never add, guess or embellish", "200 characters",
-          "language of the notes", "in English", "at most 12", "empty list", "a moderator's note beats", "newer note beats"):
+          "language of the notes", "in English", "at most 12", "empty list", "judge by what the notes say", "newer note beats"):
     ok(w in chat.TIDY_RULES, f"tidy rules mention {w!r}")
 ok(chat.TIDY_RULES.index('The default action is "rewrite"') < chat.TIDY_RULES.index('Use "delete" only'), "rewrite is the default")
 ok(chat.TIDY_MODEL == llm.MODEL_BEST and chat.TIDY_EFFORT == "medium" and chat.TIDY_COOLDOWN_SECONDS == 3600 and chat.TIDY_FAILED_COOLDOWN_SECONDS == 300 and chat.TIDY_MAX_SUGGESTIONS == 12 and chat.TIDY_MAX_NOTES_PER_SUGGESTION == 8, "constants")
@@ -247,7 +249,7 @@ async def main():
     ok(json.load(open(chat.MEMORY_FILE))["1"]["tidy_dismissed"] == [dup["key"]], "dismissal saved")
     c.mod_edit_note(1, 2, 6, "Likes tea!!", via="web")
     back = [s for s in c.tidy_state(guild)["suggestions"] if s["rule"] == "duplicate"]
-    ok(len(back) == 1 and back[0]["key"] != dup["key"] and back[0]["keep"]["id"] == 6 and back[0]["note_ids"] == [7], "a note in it changed: listed again under a new key (the moderator's note now stays)")
+    ok(len(back) == 1 and back[0]["key"] != dup["key"] and back[0]["keep"]["id"] == 7 and back[0]["note_ids"] == [6], "a note in it changed: listed again under a new key (still the newest stays, the mod's edit wins nothing)")
     ok(not c.tidy_dismiss(guild, 2, "0" * 16, via="web") and c.tidy_apply(guild, 2, "0" * 16, via="web") == (None, "missing"), "unknown key: missing")
     ok(not c.tidy_dismiss(guild, 2, dup["key"], via="web"), "the old key of a changed rule suggestion is no current one")
     mem["tidy_dismissed"] = [f"k{i}" for i in range(chat.TIDY_DISMISSED_CAP)]

@@ -18,7 +18,7 @@ def ok(c, label):
     if not c: fails += 1; print("FAIL:", label)
 
 OWNER, MOD, PLEB, GONE = 1, 2, 3, 99
-def member(uid, manage): return NS(id=uid, display_name=f"user{uid}", display_avatar=NS(url=f"http://a/{uid}"), guild_permissions=NS(manage_guild=manage))
+def member(uid, manage): return NS(id=uid, bot=False, display_name=f"user{uid}", display_avatar=NS(url=f"http://a/{uid}"), guild_permissions=NS(manage_guild=manage))
 members = {MOD: member(MOD, True), PLEB: member(PLEB, False), OWNER: member(OWNER, False)}
 EVERYONE, ME = NS(name="everyone"), NS(name="me")
 class Chan:
@@ -38,7 +38,7 @@ def line(i, uid, text):
               attachments=[], created_at=datetime.datetime(2026, 12, 7, 12, i % 60, tzinfo=datetime.timezone.utc))
 lab = Chan(80, "lab", category=NS(name="Science"), messages=[line(i, PLEB, f"lab talk {i}") for i in range(1, 9)])
 hidden, lewd = Chan(81, "staff", pub=False), Chan(82, "lewd", nsfw=True)
-guild = NS(id=500, name="Lab", icon=None, get_member=lambda uid: members.get(uid), default_role=EVERYONE, me=ME, text_channels=[lab, hidden, lewd],
+guild = NS(id=500, name="Lab", icon=None, get_member=lambda uid: members.get(uid), members=list(members.values()), default_role=EVERYONE, me=ME, text_channels=[lab, hidden, lewd],
            get_channel=lambda cid: {80: lab, 81: hidden, 82: lewd}.get(cid))
 other = NS(id=600, name="Other", icon=None, get_member=lambda uid: None, default_role=EVERYONE, me=ME, text_channels=[], get_channel=lambda cid: None)
 class Bot:
@@ -99,6 +99,7 @@ async def main():
     # add
     st, d = await call("POST", f"{G}/memory/notes", {"requested_by": MOD, "text": "  Likes <@5> tea\nvery much  "})
     ok(st == 201 and d["id"] == 1 and d["about"] is None and d["by"]["id"] == str(MOD) and d["source"] == "mod" and "\n" not in d["text"], f"add {st} {d}")
+    ok(d["mod"] == {"by": d["by"], "at": d["ts"]}, f"an entered note carries the mod who entered it, the same user object as by {d}")
     st, d = await call("POST", f"{G}/memory/notes", {"requested_by": MOD, "text": "x" * 500, "about": str(PLEB)})
     ok(st == 201 and len(d["text"]) == 200 and d["about"] == {"id": "3", "name": "user3", "avatar": "http://a/3"}, f"add about {st}")
     st, d = await call("POST", f"{G}/memory/notes", {"requested_by": MOD, "text": "left", "about": GONE})
@@ -148,6 +149,13 @@ async def main():
     # edit
     st, d = await call("PATCH", f"{G}/memory/notes/1", {"requested_by": OWNER, "text": "new"})
     ok(st == 200 and d["text"] == "new" and d["by"]["id"] == "1", f"edit {st} {d}")
+    ok(d["mod"]["by"] == d["by"] and d["mod"]["at"].endswith("+00:00"), f"an edit records the mod {d}")
+    c._memory["500"]["notes"][0]["mod"] = {"by": MOD, "at": 1e300}
+    saved_mod = c._memory["500"]["notes"][1].pop("mod")
+    st, d = await call("GET", f"{G}/memory?requested_by={MOD}"); mods = {x["id"]: x["mod"] for x in d["notes"]}
+    ok(mods[1] == {"by": {"id": str(MOD), "name": f"user{MOD}", "avatar": f"http://a/{MOD}"}, "at": None} and mods[2] is None, f"mod record JSON: user object, unusable time -> null, null without one {mods}")
+    c._memory["500"]["notes"][0]["mod"] = {"by": OWNER, "at": 1765000000.0}
+    c._memory["500"]["notes"][1]["mod"] = saved_mod
     ok((await call("PATCH", f"{G}/memory/notes/77", {"requested_by": MOD, "text": "new"}))[0] == 404, "edit missing")
     ok((await call("PATCH", f"{G}/memory/notes/abc", {"requested_by": MOD, "text": "new"}))[0] == 400, "edit bad id")
     ok((await call("PATCH", f"{G}/memory/notes/1", {"requested_by": MOD, "text": " "}))[0] == 400, "edit empty")
@@ -222,7 +230,7 @@ async def main():
     st, d = await call("GET", f"{G}/memory/listen{MQ}"); ok(st == 200 and d == {"state": "idle", "last": None, "retry_after": 0}, f"status before any run {d}")
     asked = []
     gate = asyncio.Event()
-    async def fake_ask(**kw): asked.append(kw); await gate.wait(); return NS(notes=[NS(line=1, about="member", text="Talks about the lab.", quote="lab talk 1")])
+    async def fake_ask(**kw): asked.append(kw); await gate.wait(); return NS(notes=[NS(line=1, about="member", text="Talks about the lab.", quote="lab talk 1", subject_line=0)])
     llm.ask = fake_ask; llm.configured = lambda: True
     mem["enabled"] = False; st, d = await call("POST", f"{G}/memory/listen", {"requested_by": MOD}); ok(st == 409 and d == {"error": "disabled"}, "start: memory off"); mem["enabled"] = True
     mem["listen"] = False; st, d = await call("POST", f"{G}/memory/listen", {"requested_by": MOD}); ok(st == 409 and d == {"error": "off"}, "start: listening off"); mem["listen"] = True
@@ -280,8 +288,8 @@ async def main():
     sug = d["suggestions"]
     ok([(x["source"], x["kind"]) for x in sug] == [("rule", "delete"), ("review", "rewrite"), ("review", "delete")], f"rules first {sug}")
     dup, rw, dl = sug
-    ok(dup == {"key": dup["key"], "kind": "delete", "source": "rule", "rule": "duplicate", "about": "3", "notes": [{"id": 52, "text": "Likes tea.", "source": "auto"}],
-               "keep": {"id": 53, "text": "likes TEA!", "source": "mod"}, "text": None, "reason": None} and len(dup["key"]) == 16, f"duplicate rule JSON {dup}")
+    ok(dup == {"key": dup["key"], "kind": "delete", "source": "rule", "rule": "duplicate", "about": "3", "notes": [{"id": 53, "text": "likes TEA!", "source": "mod"}],
+               "keep": {"id": 52, "text": "Likes tea.", "source": "auto"}, "text": None, "reason": None} and len(dup["key"]) == 16, f"duplicate rule JSON: the newest stays, a mod's note counts like any other {dup}")
     ok(rw == {"key": rw["key"], "kind": "rewrite", "source": "review", "rule": None, "about": str(BIG),
               "notes": [{"id": 50, "text": "Favourite is Kronii.", "source": "auto"}, {"id": 51, "text": "Favourite VTuber is Ina.", "source": "listen"}],
               "keep": None, "text": "Favourite VTuber is Ina (used to be Kronii).", "reason": "Newer wins."}, f"review rewrite JSON, user id as a string {rw}")
@@ -300,13 +308,13 @@ async def main():
     st, d = await call("POST", f"{T}/{dl['key']}", {"requested_by": MOD, "action": "apply"}); ok(st == 409 and d == {"error": "stale"} and any(x["id"] == 54 for x in mem["notes"]), f"a note changed since: stale {st} {d}")
     st, d = await call("GET", f"{G}/memory/tidy{MQ}"); ok([x["key"] for x in d["suggestions"]] == [rw["key"]], "a stale suggestion is no longer listed")
     st, d = await call("POST", f"{T}/{rw['key']}", {"requested_by": MOD, "action": "apply"})
-    ok(st == 200 and d["ok"] is True and d["action"] == "apply" and d["deleted"] == [51] and d["note"]["id"] == 50 and d["note"]["text"] == "Favourite VTuber is Ina (used to be Kronii)." and d["note"]["source"] == "auto" and d["note"]["about"]["id"] == str(BIG) and d["note"]["ts"].endswith("+00:00"), f"apply a rewrite {d}")
+    ok(st == 200 and d["ok"] is True and d["action"] == "apply" and d["deleted"] == [51] and d["note"]["id"] == 50 and d["note"]["text"] == "Favourite VTuber is Ina (used to be Kronii)." and d["note"]["source"] == "auto" and d["note"]["about"]["id"] == str(BIG) and d["note"]["ts"].endswith("+00:00") and d["note"]["mod"]["by"]["id"] == str(MOD) and d["note"]["mod"]["at"].endswith("+00:00"), f"apply a rewrite: the approving mod recorded {d}")
     ok([x["id"] for x in mem["notes"] if x["about"] == BIG] == [50], "applied: one note left")
     st, d = await call("POST", f"{T}/{rw['key']}", {"requested_by": MOD, "action": "apply"}); ok(st == 409 and d == {"error": "stale"}, "applying twice: stale")
     mem["notes"].append({"id": 55, "text": "Likes tea", "about": PLEB, "by": PLEB, "source": "auto", "ts": 500.0})
     st, d = await call("GET", f"{G}/memory/tidy{MQ}"); dup2 = d["suggestions"][0]
     st, d = await call("POST", f"{T}/{dup2['key']}", {"requested_by": MOD, "action": "apply"})
-    ok(st == 200 and d == {"ok": True, "action": "apply", "deleted": [52, 55], "note": None} and [x["id"] for x in mem["notes"] if x["about"] == PLEB] == [53], f"apply a duplicate rule: a deletion, note null {d}")
+    ok(st == 200 and d == {"ok": True, "action": "apply", "deleted": [52, 53], "note": None} and [x["id"] for x in mem["notes"] if x["about"] == PLEB] == [55], f"apply a duplicate rule: a deletion, note null {d}")
     # a Chat cog loaded before these existed
     for name, method, path, body in (("tidy_state", "GET", f"/memory/tidy{MQ}", None), ("tidy_review", "POST", "/memory/tidy", {"requested_by": MOD}), ("tidy_apply", "POST", "/memory/tidy/abc", {"requested_by": MOD, "action": "apply"}), ("tidy_dismiss", "POST", "/memory/tidy/abc", {"requested_by": MOD, "action": "dismiss"}),
                                      ("listen_now", "POST", "/memory/listen", {"requested_by": MOD}), ("listen_state", "GET", f"/memory/listen{MQ}", None), ("listen_report", "GET", f"/memory/listen/report{MQ}", None), ("listen_channels", "PUT", "/memory/channels/80", {"requested_by": MOD, "excluded": True})):
@@ -314,6 +322,9 @@ async def main():
         st, d = await call(method, G + path, body); ok(st == 503 and d == {"error": "chat unavailable"}, f"older cog without {name}: {st}")
         delattr(c, name)
     c.listen_channels = None; st, d = await call("GET", f"{G}/memory{MQ}"); ok(st == 200 and "channels" not in d, "older cog: memory answers without the channel list"); del c.listen_channels
+    st, d = await call("GET", f"{G}/memory{MQ}")
+    ok(st == 200 and d["reach"] == c.memory_reach(500) and set(d["reach"]) == {"ceiling", "server", "largest", "all", "notes", "review_reads"} and d["reach"]["notes"] == len(d["notes"]) and all(type(v) is int for v in d["reach"].values()), f"memory carries reach {d.get('reach')}")
+    c.memory_reach = None; st, d = await call("GET", f"{G}/memory{MQ}"); ok(st == 200 and "reach" not in d, "older cog: memory answers without reach"); del c.memory_reach
     # owner unknown: nobody passes the owner-only view
     api._owner_id = None
     async def boom(): raise RuntimeError

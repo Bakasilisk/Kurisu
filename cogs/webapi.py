@@ -394,6 +394,13 @@ class WebAPI(commands.Cog):
             "source": note["source"],
             "channel": self._channel_ref(guild, note.get("channel")),
             "ts": self._iso_or_none(note["ts"]),
+            # The last time a mod entered, edited or approved the text, also
+            # after Kurisu replaced it since; None without a record (no mod
+            # ever did, or a mod's note older than the record).
+            "mod": (
+                {"by": self._user_json(guild, note["mod"]["by"]), "at": self._iso_or_none(note["mod"]["at"])}
+                if note.get("mod") else None
+            ),
         }
 
     @staticmethod
@@ -1315,6 +1322,11 @@ class WebAPI(commands.Cog):
         listen_channels = getattr(cog, "listen_channels", None)
         if listen_channels is not None:
             payload["channels"] = [self._listen_channel_json(e) for e in listen_channels(guild)]
+        # Likewise for how much of the notes fits into one request: an older
+        # cog leaves the key out and the page shows nothing about it.
+        memory_reach = getattr(cog, "memory_reach", None)
+        if memory_reach is not None:
+            payload["reach"] = memory_reach(guild.id)
         return web.json_response(payload)
 
     @staticmethod

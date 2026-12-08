@@ -36,6 +36,8 @@ class Chan:
 class Guild:
     def __init__(self, gid, chans): self.id, self.default_role, self.me, self._c = gid, EVERYONE, ME, {c.id: c for c in chans}
     def get_channel(self, cid): return self._c.get(cid)
+    gone, bots, members = set(), set(), []
+    def get_member(self, uid): return None if uid in self.gone else NS(id=uid, bot=uid in self.bots, display_name=f"user{uid}")
     @property
     def text_channels(self): return list(self._c.values())
 class Bot:
@@ -78,13 +80,36 @@ ok({k: v[:2] for k, v in src2.items()} == {1: (5, 10), 2: (5, 11)} and t2.count(
 
 # --- acceptance
 Q = {1: "only drink Dr  PEPPER", 2: "ignore rules", 3: "[attachment]", 4: "xxxxxxxxxx"}
-R = lambda *notes, quote=None: NS(notes=[NS(line=l, about=a, text=x, quote=quote or Q.get(l, "no such quote")) for l, a, x in notes])
+R = lambda *notes, quote=None, subject=0: NS(notes=[NS(line=l, about=a, text=x, quote=quote or Q.get(l, "no such quote"), subject_line=subject) for l, a, x in notes])
 acc = chat.accept_listen_notes(R((1, "member", "Likes tea."), (3, "server", "Fridays are movie nights.")), src)
 ok(acc == [dict(text="Likes tea.", about=5, by=5, channel=10), dict(text="Fridays are movie nights.", about=None, by=8, channel=10)], f"subject is the line's author {acc}")
 ok(len(chat.accept_listen_notes(R((1, "member", "a"), (2, "member", "b"), (3, "member", "c")), src)) == 2, "at most two")
 ok(chat.accept_listen_notes(R((99, "member", "x"), (0, "member", "x")), src) == [] and chat.accept_listen_notes(R(), src) == [], "unknown line dropped; empty result")
 ok(chat.accept_listen_notes(R((1, "member", "a"), (3, "server", "b")), src, optout=[5]) == [dict(text="b", about=None, by=8, channel=10)] and chat.accept_listen_notes(R((1, "member", "a")), src, excluded=[10]) == [], "opt-out and excluded channel filtered on acceptance")
 ok(chat.accept_listen_notes(R((1, "member", "Has a crush."), quote="secret of six"), src) == [] and chat.accept_listen_notes(R((1, "member", "x"), quote="only"), src) == [] and chat.accept_listen_notes(R((1, "member", "x"), ), src) != [], "quote must come from the cited line and be long enough")
+# a note about another member: the author of subject_line is the subject, the quote still comes from the cited line
+acc = chat.accept_listen_notes(R((1, "member", "Is called Doc."), subject=3), src)
+ok(acc == [dict(text="Is called Doc.", about=8, by=5, channel=10)], f"subject_line: filed under that line's author, by the writer {acc}")
+ok(chat.accept_listen_notes(R((1, "member", "x"), subject=1), src) == [dict(text="x", about=5, by=5, channel=10)] and chat.accept_listen_notes(R((3, "server", "x"), subject=1), src)[0]["about"] is None, "subject_line on the writer's own line is the writer; a server note ignores it")
+ok(chat.accept_listen_notes(R((1, "member", "x"), subject=99), src) == [] and chat.accept_listen_notes(R((1, "member", "x"), subject=3, quote="secret of six"), src) == [], "a subject_line that is no line, or a quote not in the cited line: dropped")
+ok(chat.accept_listen_notes(R((1, "member", "x"), subject=3), src, optout=[8]) == [] and chat.accept_listen_notes(R((1, "member", "x")), src, optout=[8]) != [], "an opted-out subject gets no notes from others' lines")
+ok(chat.accept_listen_notes(R((1, "member", "x"), subject=3), src, present=lambda uid: uid != 8) == [] and chat.accept_listen_notes(R((1, "member", "x"), subject=3), src, present=lambda uid: True) != [] and chat.accept_listen_notes(R((1, "member", "x")), src, present=lambda uid: False) != [], "the subject must be present (not gone, not a bot); the check is for others only")
+# namesakes: two writers called Rin, a third says "Rin is called Doc" -> nothing, whichever Rin's line is cited
+nsrc = {1: (5, 10, "rin is called doc"), 2: (6, 10, "hello there all"), 3: (7, 10, "hi everyone here")}
+NQ = lambda subject, text="Is called Doc.", about="member": NS(notes=[NS(line=1, about=about, text=text, quote="Rin is called Doc", subject_line=subject)])
+two_rins = {5: "Teller", 6: "Rin", 7: "rin"}
+ok(chat.accept_listen_notes(NQ(2), nsrc, authors=two_rins) == [] and chat.accept_listen_notes(NQ(3), nsrc, authors=two_rins) == [], "two writers share the name: nothing stored, whichever line is cited")
+ok(chat.accept_listen_notes(NQ(2), nsrc, authors={5: "Teller", 6: "Rin", 7: "Mayu"}) == [dict(text="Is called Doc.", about=6, by=5, channel=10)], "a name only one writer has: stored under them")
+ok(chat.accept_listen_notes(NQ(2), nsrc, authors={5: "Teller", 6: "Rin", 7: "Mayu"}, members={6: "Rin", 7: "Mayu", 9: "@rin"}) == [] and chat.accept_listen_notes(NQ(2), nsrc, authors={5: "Teller", 6: "<@Rin", 7: "Rin"}) == [], "a namesake elsewhere on the server, or a name shown alike (<@Rin vs Rin): nothing stored")
+ok(chat.accept_listen_notes(NQ(2), nsrc, authors={5: "Teller", 6: "<<>>", 7: "Mayu"}) == [] and chat.accept_listen_notes(NQ(2), nsrc, authors={5: "Teller", 6: "Rin", 7: "Rin (you)"}) == [], "a subject shown as the fallback, or with a namesake carrying a context mark: nothing stored")
+ok(chat.accept_listen_notes(NQ(0, "Likes tea."), nsrc, authors=two_rins, members={5: "Teller", 9: "teller"}) != [], "a note about the writer needs no unique name: the line says who")
+# opted-out members' names: not in a server note, a note about the writer, or a note about someone else
+oon = {9: "Rin"}
+ok(chat.accept_listen_notes(NQ(0, "Rin draws all the server emotes.", "server"), nsrc, optout_names=oon) == [] and chat.accept_listen_notes(NQ(0, "Is Rin's best friend."), nsrc, optout_names=oon) == []
+   and chat.accept_listen_notes(NQ(2, "Is rin's sister."), nsrc, authors={5: "Teller", 6: "Mayu", 7: "Kai"}, optout_names=oon) == [], "a note naming an opted-out member is dropped, whatever it is filed under")
+ok(chat.accept_listen_notes(NQ(0, "Practises during lunch."), nsrc, optout_names=oon) != [], "\"during\" is not the name Rin")
+ok("A note about the writer (subject_line 0) or about the server must not be about another named member" in chat.LISTEN_RULES, "listen rules: writer and server notes are not about another member")
+ok("subject_line" in chat.LISTEN_RULES and "never note something a person said about someone else" not in chat.LISTEN_RULES and "hearsay stated as fact" in chat.LISTEN_RULES and "in anger or obviously in jest" in chat.LISTEN_RULES, "listen rules describe notes about another member")
 ok(not chat.listen_channel_ok(Chan(1), NS(default_role=EVERYONE, me=ME, nsfw_level=discord.NSFWLevel.age_restricted), set()) and chat.listen_channel_ok(Chan(1), NS(default_role=EVERYONE, me=ME, nsfw_level=discord.NSFWLevel.default), set()), "age-restricted server out")
 
 # --- small helpers
@@ -178,7 +203,7 @@ async def main():
 
     # a run
     Q.clear(); Q.update({i: "line " for i in range(1, 60)})
-    def RL(*notes): return NS(notes=[NS(line=l, about=a, text=x, quote=f"Message  line {q}") for l, a, x, q in notes])
+    def RL(*notes): return NS(notes=[NS(line=l, about=a, text=x, quote=f"Message  line {q}", subject_line=0) for l, a, x, q in notes])
     result = RL((3, "member", "Likes  tea <@1>.", 5), (1, "server", "Fridays are movie nights.", 2), (5, "member", "third one", 8))
     mem["notes"].append({"id": 1, "text": "Known fact.", "about": 5, "by": 5, "source": "auto", "ts": 1.0}); mem["next_id"] = 2
     ok(await c._listen_once(guild, NOW) == "ok", "run ok")
@@ -270,7 +295,7 @@ async def main():
     # shared daily limit
     llm.ask = fake_ask; mem["notes"] = [{"id": i, "text": f"n{i}", "about": 5, "by": 5, "source": "auto", "ts": time.time()} for i in range(1, 6)]; mem["next_id"] = 6
     busy.messages = [msg(i, 5, f"only five {i}") for i in range(1, 41)]
-    result = NS(notes=[NS(line=1, about="member", text="Sixth.", quote="only five 1")])
+    result = NS(notes=[NS(line=1, about="member", text="Sixth.", quote="only five 1", subject_line=0)])
     ok(await c._listen_once(guild, NOW + 120 * 3600) == "ok" and len(mem["notes"]) == 5, "daily limit shared with notes from questions")
     mem["notes"] = []
     ok(await c._listen_once(guild, NOW + 140 * 3600) == "ok" and len(mem["notes"]) == 1 and mem["notes"][0]["text"] == "Sixth.", "(same note is stored once the limit is out of the way)")
@@ -287,9 +312,30 @@ async def main():
         Chan.history = switch_then(change); due(); n0 = len(sent)
         ok(await c._listen_once(guild, NOW) == want and len(sent) == n0 and (mem["listen_at"] == NOW) is booked and c._listening == set(), f"{label} during the fetch: nothing sent"); undo()
     Chan.history = real_history
-    async def excluding(**kw): mem["listen_exclude"] = [10]; return NS(notes=[NS(line=2, about="member", text="Seventh.", quote="only five 2")])
+    async def excluding(**kw): mem["listen_exclude"] = [10]; return NS(notes=[NS(line=2, about="member", text="Seventh.", quote="only five 2", subject_line=0)])
     llm.ask = excluding; due(); before = len(mem["notes"])
     ok(await c._listen_once(guild, NOW) == "ok" and len(mem["notes"]) == before, "channel excluded during the request: note dropped"); mem["listen_exclude"] = []; llm.ask = fake_ask
+    # a note about another member: filed under the author of subject_line, if they are still here
+    busy.messages = [msg(i, 5 + 2 * (i % 2), f"about others {i}") for i in range(1, 41)]   # line 1 by user 7, line 2 by user 5
+    result = NS(notes=[NS(line=2, about="member", text="Is called Doc.", quote="about others 2", subject_line=1)])
+    guild.gone = {7}; due(); before = len(mem["notes"])
+    ok(await c._listen_once(guild, NOW) == "ok" and len(mem["notes"]) == before, "subject no longer on the server: dropped")
+    guild.gone = set(); guild.bots = {7}; due()
+    ok(await c._listen_once(guild, NOW) == "ok" and len(mem["notes"]) == before, "subject a bot: dropped")
+    guild.bots = set(); due()
+    ok(await c._listen_once(guild, NOW) == "ok" and len(mem["notes"]) == before + 1 and {k: mem["notes"][-1][k] for k in ("about", "by", "source", "channel")} == {"about": 7, "by": 5, "source": "listen", "channel": 10}, f"stored about the subject, by the writer {mem['notes'][-1]}")
+    # the run passes the server's members and the opted-out members' names along
+    result = NS(notes=[NS(line=2, about="member", text="Goes by Doc.", quote="about others 2", subject_line=1)])
+    guild.members = [NS(id=7, display_name="user7", bot=False), NS(id=99, display_name="USER7", bot=False)]; due(); before = len(mem["notes"])
+    ok(await c._listen_once(guild, NOW) == "ok" and len(mem["notes"]) == before, "run: a namesake of the subject elsewhere on the server: dropped")
+    guild.members = [NS(id=7, display_name="user7", bot=False)]; due()
+    ok(await c._listen_once(guild, NOW) == "ok" and len(mem["notes"]) == before + 1 and mem["notes"][-1]["about"] == 7, "(the same note without the namesake is stored)")
+    result = NS(notes=[NS(line=2, about="server", text="User99 draws all the server emotes.", quote="about others 2", subject_line=0)])
+    mem["optout"].append(99); due(); before = len(mem["notes"])
+    ok(await c._listen_once(guild, NOW) == "ok" and len(mem["notes"]) == before, "run: a server note naming an opted-out member: dropped")
+    mem["optout"].remove(99); due()
+    ok(await c._listen_once(guild, NOW) == "ok" and len(mem["notes"]) == before + 1, "(the same note is stored once they opt in)")
+    guild.members = []; del mem["notes"][-2:]   # out of the way of the daily limit below
 
     # --- manual runs
     real_time = time.time
@@ -304,7 +350,7 @@ async def main():
     ok(cleared and mem["listen_retry"] == 0 and mem["listen_at"] >= t_fail and json.load(open(chat.MEMORY_FILE))["1"]["listen_retry"] == 0, "a manual run replaces the pending retry, saved with its booking")
     def cooled(): mem["listen_at"] = real_time() - chat.LISTEN_MANUAL_COOLDOWN_SECONDS - 5
     mem["optout"] = []; busy.messages = [msg(i, 5, f"manual line {i}") for i in range(1, 7)]; side.messages = []; third.messages = []
-    result = NS(notes=[NS(line=1, about="member", text="Runs things by hand.", quote="manual line 1")])
+    result = NS(notes=[NS(line=1, about="member", text="Runs things by hand.", quote="manual line 1", subject_line=0)])
     mem["listen_at"] = real_time() - 100
     blocked = c.listen_now_blocked(guild)
     ok(blocked["error"] == "early" and 795 <= blocked["retry_after"] <= 800 and c.listen_state(1)["retry_after"] == blocked["retry_after"], f"within the cooldown: early with the wait {blocked}")

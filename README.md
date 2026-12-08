@@ -497,27 +497,47 @@ Message History permission she answers without it.
 
 **Memory.** Kurisu keeps short notes (up to 200 characters each) about the server and about
 individual members, and takes them herself: at most one per answer, and only from what a member
-said about themselves in their own message, or about the server. She is told to keep it harmless
-(preferences, nicknames, running jokes) and to leave out health, politics, religion, sexuality,
-money, addresses, real names and anything about third parties; that is an instruction to the
-model, not a filter, so mods should look at the list now and then. What the code itself
-guarantees is narrower: a note filed under a member can only come from that member's own
-message. A note filed under the server can still mention someone, or be nonsense a member
-talked her into. She may also correct herself: when a member contradicts a note about them ("my favourite is
+said in their own message, about themselves, about the server, or about another member. She is
+told to keep it harmless (preferences, nicknames, running jokes), to leave out health, politics,
+religion, sexuality, money, addresses, real names and the like, and to note about another member
+only harmless lasting things (a nickname others use, a shared hobby, a role in the community),
+since hearsay stated as fact is what gossip looks like; that is an instruction to the model, not
+a filter, so mods should look at the list now and then. What the code itself guarantees is
+narrower: a note filed under a member comes from that member's own message, or, for a note about
+someone else, she has to name that person, and it is stored only if the code can tell for sure
+who is meant: the name (as she is shown it, `@` and case aside) belongs to exactly one member who
+took part in the conversation (the asker, the authors in the channel context, anyone who replied)
+or is mentioned in the message she answers, and to no one else on the whole server; a member the
+message mentions is known by the mention, so a namesake elsewhere doesn't matter then, but two
+mentioned members of the same name do. The member must still be on the server, not a bot and
+not opted out (`/mynotes optout`); otherwise nothing is stored. Such a note is
+filed under the person it is about, so they see it in `/mynotes` (marked as from another
+member's message), can delete it there and can correct it by telling her; it counts towards the
+daily limit of the member who said it. When a message mentions a member, their notes come along
+with it, as when a member joins the conversation, so she doesn't note again what is already
+there; she can't replace those notes from someone else's message. No note at all, whether filed
+under the server, the writer or another member, may name a member who opted out: the code drops
+any note whose text contains an opted-out member's name as a whole word (names shorter than 3
+characters aside). A note filed under the server can still talk about someone by a nickname,
+or be nonsense a member talked her into. She may also correct herself: when a member contradicts a note about them ("my favourite is
 Ina, not Kronii"), she replaces that note instead of adding a second one. The code allows this
-only for a note about the member she is answering that she wrote herself, or that this member
-entered about themselves as a mod; the note keeps its number,
+for any note about the member she is answering, a mod's note included (a mod's note counts like
+hers; mods delete or adjust what they disagree with), and never for a server note or a note
+about someone else; the note keeps its number,
 and a note she took earlier in the same conversation is shown to her again with the next
 message, so "no wait, Ina" as a reply corrects it too. A note a mod edits while a conversation
-runs reaches her the same way, marked as the mod's wording, which she cannot replace;
-and a replacement counts towards the daily limit like a new note. Any other mod's note, a server note
-or one about someone else is never replaced: next to such a mod's note she can only add a second,
-possibly contradicting one, which a mod then has to tidy up. What she replaces a note with is
+runs reaches her the same way, with its new text,
+and a replacement counts towards the daily limit like a new note. Every note keeps a record of
+the last mod who entered, edited or approved its text, also after she replaces it; `/memory
+list`, `/mynotes` and kurisu-web show it. What she replaces a note with is
 again the model's decision, so a member could talk her into overwriting a correct note about
 themselves with nonsense, or a message in the channel could try to; she is told to ignore
 such requests, and `/mynotes` shows a member what she currently has. At most 5 notes per member
 per 24 hours are taken from one member's messages. There is no limit on how many notes are
-kept and nothing is deleted automatically.
+kept and nothing is deleted automatically. One request carries at most about 60,000 characters
+of notes: past that a conversation gets the newest notes about the server and the members taking
+part and leaves the oldest out (a mod's note has no priority), and a review (see Tidying up)
+reads the oldest; nothing is deleted for it. kurisu-web shows how close a server is to that.
 
 **Listening.** Where memory is on she also listens on her own, unless a mod turns that off:
 at most once every 6 hours per server. Nothing is counted in the meantime: once 6 hours have
@@ -534,7 +554,11 @@ people in it, to the Anthropic API — messages from members who never talked to
 A member who doesn't want that runs `/mynotes optout`: their messages are then left out before
 anything is sent. What she read is not stored; an overheard note records the channel and whose
 message it came from. A note about a member is filed under the author of the message it cites,
-and only if it quotes that message; what the note then says is the model's wording, so a member
+or, when it is about someone else, under the author of another line she points to in the same
+stretch (who must still be on the server and not opted out; an opted-out member's lines are never
+in it anyway, and nothing is kept when another writer in the stretch or any other member of the
+server has the same name, since she points to a line by whom she thinks is meant), and only if
+it quotes the cited message; no overheard note may name an opted-out member either; what the note then says is the model's wording, so a member
 could still try to talk her into noting nonsense about whoever wrote a nearby line — the same
 caveat as above, and a reason for mods to look at overheard notes now and then. An automatic run
 whose request fails on a timeout, an API error or a rate limit is tried once more 30 minutes later,
@@ -564,17 +588,19 @@ shows, per channel, the usable lines of her last read and how far a run would re
 page suggests how to clean them up, and a mod applies or dismisses each suggestion with a click;
 nothing is changed without that click, and there is no "apply all". Two rules are checked every
 time the page loads, at no cost: notes about the same member (or the server) that say the same
-apart from case, spacing and a full stop, exclamation or question mark at the end (a mod's note stays if there is one, otherwise the
-newest), and the notes about a member who has left the server (only once Discord has sent the
+apart from case, spacing and a full stop, exclamation or question mark at the end (the newest
+stays; a mod's note counts like any other), and the notes about a member who has left the server (only once Discord has sent the
 full member list, so nobody present is mistaken for gone). On top of that a mod can start a review
-of all notes on the page: `claude-fable-5-2` at medium effort, at most once an hour per server (5
+of all notes on the page (past the size limit above it reads the oldest ones): `claude-fable-5-2` at medium effort, at most once an hour per server (5
 minutes after a review that failed). It suggests merging notes that belong together, resolving a
 contradiction into the current state, rewording an unclear note, or deleting one that should never
 have been kept, each with a short reason; at most 12 per review, and often none. A suggestion
 disappears as soon as a note it names is changed or deleted, and a dismissed one stays hidden
-until then. Applying a rewrite keeps the oldest note's number and date and deletes the others. If
-all of them were her own notes, the result stays hers, so she can still correct it when the member
-contradicts it later; otherwise it counts as entered by the mod who applied it. A review sends
+until then. Applying a rewrite keeps the oldest note's number and date and deletes the others. For
+notes about a member the result keeps where it came from, so she can still correct it when the
+member contradicts it later; a rewritten server note counts as entered by the mod who applied it.
+Either way the note records that mod as the last one who adjusted it. Contradictions are resolved
+newer over older, otherwise by what the notes say; a mod's note counts like hers. A review sends
 every note of the server to the Anthropic API and shows up as `Chat/tidy` in the usage statistics.
 
 When a conversation starts she is given every note about the server and about the members
@@ -585,7 +611,7 @@ recite them on request. Mods (Manage Server, bot owner) manage the notes:
 | Command | Description |
 |---|---|
 | `memory` | Whether memory is on and how many notes there are |
-| `memory list [member] [page]` | Show the notes with number, subject, origin and date. Slash only, so only you see them |
+| `memory list [member] [page]` | Show the notes with number, subject, origin (whose message, or the mod who entered it, and the mod who last adjusted it) and date. Slash only, so only you see them |
 | `memory add [member] <text>` | Enter a note about the server, or about a member (on `.`, mention them or give their ID) |
 | `memory edit <number> <text>` | Replace a note's text. It then counts as entered by you; an overheard note keeps the channel it started in |
 | `memory forget <number>` | Delete one note |
@@ -601,11 +627,11 @@ Every member can look at and delete what she has noted about them:
 
 | Command | Description |
 |---|---|
-| `mynotes` | The notes about you on this server. Slash only, so only you see them |
+| `mynotes` | The notes about you on this server, each marked when it was overheard, came from another member's message or was adjusted by a mod. Slash only, so only you see them |
 | `mynotes forget <number\|all>` | Delete one of the notes about you, or all of them |
-| `mynotes optout` / `mynotes optin` | She skips your messages when she listens in public channels / undo that. Notes she already has stay until you delete them, and she still takes notes when you talk to her |
+| `mynotes optout` / `mynotes optin` | She skips your messages when she listens in public channels and notes nothing others say about you (no note that names you is kept) / undo that. Notes she already has stay until you delete them, and she still takes notes when you talk to her |
 
-`/mynotes` also says whether she listens on this server and how to opt out.
+`/mynotes` also says whether she listens on this server and how to opt out of that and of notes from what others say about you.
 
 `/summary` and `/catchup` read the notes too, when chat and its memory are on: the notes about
 the server and about the members who wrote in the summarised stretch go along, only so that
@@ -871,7 +897,7 @@ manual setup needed:
 | `cerberus.json` | Cerberus config, including active lockdown state |
 | `palantir.json`, `palantir_messages.json` | Palantir config, message cache |
 | `management.json` | Unloaded extensions, per-guild feature toggles |
-| `chat_memory.json` | Kurisu's chat notes about each server and its members (with when a mod last edited one, `edited`), the memory and listening settings (excluded channels, opt-outs), a log of her listening runs (numbers only, the last 200 per server), whether a failed automatic run is being retried (`listen_retry`), the last review of her notes with its suggestions (`tidy`) and the suggestions a mod dismissed (`tidy_dismissed`, the last 200) |
+| `chat_memory.json` | Kurisu's chat notes about each server and its members (with when a mod last edited one, `edited`, and which mod last entered, edited or approved its text and when, `mod`, kept when she replaces it), the memory and listening settings (excluded channels, opt-outs), a log of her listening runs (numbers only, the last 200 per server), whether a failed automatic run is being retried (`listen_retry`), the last review of her notes with its suggestions (`tidy`) and the suggestions a mod dismissed (`tidy_dismissed`, the last 200) |
 | `llm_usage.json` | Rate-limit state of the Claude-backed features (summary, explain, reminders, wrapped, catchup, chat) |
 | `llm_stats.json` | Daily token totals of the Claude-backed features per server, feature and model, kept 400 days; numbers only, shown as estimated cost in the web dashboard |
 | `reminders.json` | Pending reminders |

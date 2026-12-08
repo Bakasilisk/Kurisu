@@ -204,11 +204,11 @@ class Typing:
 _mid = [1000]
 class Ctx:
     def __init__(self, user=1, guild=1, channel=10, mod=False, slash=False, nsfw=False, name="Member"):
-        self.guild = NS(id=guild, get_member=lambda uid: None if uid == 4040 else NS(display_name=f"Member{uid}")); self.author = NS(id=user, display_name=name, bot=False)
+        self.guild = NS(id=guild, get_member=lambda uid: None if uid == 4040 else NS(id=uid, display_name=NAMES.get(uid, f"Member{uid}"), bot=uid in BOTS), members=GUILD_MEMBERS); self.author = NS(id=user, display_name=name, bot=False)
         self.channel = NS(id=channel, is_nsfw=lambda: nsfw)
         self.permissions = NS(manage_guild=mod); self.interaction = object() if slash else None
         self.sent = []; self.log = []; self.typing_raises = False
-        self.message = NS(attachments=[], to_reference=lambda fail_if_not_exists=True: ("ref", fail_if_not_exists))
+        self.message = NS(attachments=[], mentions=[], to_reference=lambda fail_if_not_exists=True: ("ref", fail_if_not_exists))
     def typing(self): return Typing(self)
     async def reply(self, text, **kw):
         assert self.interaction is not None, "ctx.reply used off the slash path"
@@ -218,6 +218,9 @@ class Ctx:
         kw.setdefault("ephemeral", False)
         _mid[0] += 1; self.sent.append((text, kw)); self.log.append("reply"); return NS(id=_mid[0])
 owner_calls = []
+BOTS = {999, 4141}  # her own account and another bot
+# Display names other than "Member<id>", and the guild's member list (for namesakes on the server).
+NAMES = {}; GUILD_MEMBERS = []
 class Bot:
     async def is_owner(self, u): owner_calls.append(u.id); return u.id == 777
     def get_cog(self, name): return mgmt
@@ -426,15 +429,15 @@ async def flow():
     ok(".ask what?" in calls[-1]["messages"][0]["content"], "slash: nothing skipped")
 
     # ---- memory: pure parts ----
-    ok(chat.split_note("Hi there.") == ("Hi there.", None, None, None), "no note")
-    ok(chat.split_note('Hi.\n<remember about="me">Likes tea.</remember>') == ("Hi.", "me", "Likes tea.", None), "note split off")
-    ok(chat.split_note("Hi. <REMEMBER about='server' >Mondays are\nMayuri day.</remember > trailing") == ("Hi.", "server", "Mondays are\nMayuri day.", None), "loose tag form, trailing text never posted")
+    ok(chat.split_note("Hi there.") == ("Hi there.", None, None, None, None), "no note")
+    ok(chat.split_note('Hi.\n<remember about="me">Likes tea.</remember>') == ("Hi.", "me", "Likes tea.", None, None), "note split off")
+    ok(chat.split_note("Hi. <REMEMBER about='server' >Mondays are\nMayuri day.</remember > trailing") == ("Hi.", "server", "Mondays are\nMayuri day.", None, None), "loose tag form, trailing text never posted")
     for broken in ['Hi. <remember about="me">never closed', 'Hi. <remember about="him">x</remember>', "Hi. <remember>x</remember>", "Hi. < remember"]:
-        ok(chat.split_note(broken) == ("Hi.", None, None, None), "broken tag cut, no note: %r" % broken)
+        ok(chat.split_note(broken) == ("Hi.", None, None, None, None), "broken tag cut, no note: %r" % broken)
     ok(chat.split_note('<remember about="me">x</remember>')[0] == "", "note only: nothing to post")
-    ok(chat.split_note('Ok. <remember about="me" replaces="12">Oshi is Ina.</remember>') == ("Ok.", "me", "Oshi is Ina.", 12) and chat.split_note("Ok. <remember about='me' replaces=#7 >x</remember>")[3] == 7 and chat.split_note('Ok. <remember about="server" replaces="3">x</remember>') == ("Ok.", "server", "x", 3), "replaces parsed")
+    ok(chat.split_note('Ok. <remember about="me" replaces="12">Oshi is Ina.</remember>') == ("Ok.", "me", "Oshi is Ina.", 12, None) and chat.split_note("Ok. <remember about='me' replaces=#7 >x</remember>")[3] == 7 and chat.split_note('Ok. <remember about="server" replaces="3">x</remember>') == ("Ok.", "server", "x", 3, None), "replaces parsed")
     for bad in ('Ok. <remember about="me" replaces="abc">x</remember>', 'Ok. <remember about="me" replaces="-1">x</remember>', 'Ok. <remember replaces="1" about="him">x</remember>', 'Ok. <remember replaces="1">x</remember>', 'Ok. <remember about="me" replaces="1" extra="2">x</remember>'):
-        ok(chat.split_note(bad) == ("Ok.", None, None, None), "malformed replaces: cut, no note: %r" % bad)
+        ok(chat.split_note(bad) == ("Ok.", None, None, None, None), "malformed replaces: cut, no note: %r" % bad)
     rm = {"enabled": True, "next_id": 6, "notes": [
         {"id": 1, "text": "Oshi is Kronii.", "about": 7, "by": 7, "source": "auto", "ts": 1.0},
         {"id": 2, "text": "Overheard thing.", "about": 7, "by": 7, "source": "listen", "channel": 10, "ts": 1.0},
@@ -445,13 +448,18 @@ async def flow():
     ok(why == "ok" and n is rm["notes"][0] and n == {"id": 1, "text": "Oshi is @1 Ina.", "about": 7, "by": 7, "source": "auto", "ts": 50.0} and len(rm["notes"]) == 5 and rm["next_id"] == 6, f"own note replaced in place {n}")
     n, why = chat.replace_note(rm, 2, "Now told directly.", user_id=7, now=51.0)
     ok(why == "ok" and n["source"] == "auto" and "channel" not in n and chat._note_ok(n), "an overheard note she corrects becomes a direct one")
-    for nid, label in ((3, "a mod's note"), (4, "another member's note"), (5, "a server note"), (77, "an unknown number")):
+    for nid, label in ((3, "a mod's note about someone else"), (4, "another member's note"), (5, "a server note"), (77, "an unknown number")):
         before = [dict(x) for x in rm["notes"]]
-        ok(chat.replace_note(rm, nid, "Hijack.", user_id=7, now=60.0) == (None, "missing" if nid == 77 else "forbidden") and rm["notes"] == before, f"cannot replace {label}")
+        ok(chat.replace_note(rm, nid, "Hijack.", user_id=8 if nid == 3 else 7, now=60.0) == (None, "missing" if nid == 77 else "forbidden") and rm["notes"] == before, f"cannot replace {label}")
     ok(chat.replace_note(rm, 1, "   ", user_id=7, now=60.0) == (None, "empty") and chat.replace_note(rm, 1, "now told DIRECTLY.", user_id=7, now=60.0) == (None, "duplicate") and chat.replace_note(rm, 1, "oshi is @1 ina.", user_id=7, now=61.0)[1] == "ok", "empty / duplicate of another note refused; same note re-worded is fine")
     blk, _ = chat.notes_block(rm["notes"], {7: "Rin", 8: "Mayu"}, numbered=True)
-    ok("- [#1] oshi is @1 ina." in blk and "- [#4] About someone else." in blk and "- Server thing." in blk and "- Mod said so." in blk and "[#" not in chat.notes_block(rm["notes"], {7: "Rin"})[0], "numbers only in the numbered block, and only on notes she may replace")
-    ok(chat.split_note('Ok. <remember replaces="12" about="me">Oshi is Ina.</remember>') == ("Ok.", "me", "Oshi is Ina.", 12), "attributes in either order")
+    ok("- [#1] oshi is @1 ina." in blk and "- [#4] About someone else." in blk and "- Server thing." in blk and "- [#3] Mod said so." in blk and "[#" not in chat.notes_block(rm["notes"], {7: "Rin"})[0], "numbers only in the numbered block, on every member note, never on a server note")
+    rm["notes"][2]["mod"] = {"by": 99, "at": 1.0}
+    n, why = chat.replace_note(rm, 3, "Mod was wrong.", user_id=7, now=62.0)
+    ok(why == "ok" and n["source"] == "auto" and n["by"] == 7 and n["mod"] == {"by": 99, "at": 1.0} and chat._note_ok(n), "a mod's note about the member counts like hers: she replaces it, and the trace of the mod stays")
+    old = {"enabled": True, "notes": [{"id": 1, "text": "Old mod note.", "about": 7, "by": 99, "source": "mod", "ts": 3.0}, {"id": 2, "text": "Old edit.", "about": 7, "by": 98, "source": "mod", "ts": 3.0, "edited": 4.0}]}
+    ok(chat.replace_note(old, 1, "New.", user_id=7, now=9.0)[0]["mod"] == {"by": 99, "at": 3.0} and chat.replace_note(old, 2, "Newer.", user_id=7, now=9.0)[0]["mod"] == {"by": 98, "at": 4.0}, "a mod's note from before the record: replacing it records the mod from what the note says")
+    ok(chat.split_note('Ok. <remember replaces="12" about="me">Oshi is Ina.</remember>') == ("Ok.", "me", "Oshi is Ina.", 12, None), "attributes in either order")
     full = {"enabled": True, "next_id": 9, "notes": [{"id": i, "text": f"n{i}", "about": 7, "by": 7, "source": "auto", "ts": 1000.0} for i in range(1, 6)] + [{"id": 6, "text": "old one", "about": 7, "by": 7, "source": "auto", "ts": 1.0}]}
     ok(chat.replace_note(full, 6, "new one", user_id=7, now=1001.0) == (None, "rate") and full["notes"][5]["text"] == "old one" and chat.replace_note(full, 1, "n1 again", user_id=7, now=1001.0) == (None, "rate"), "a replacement counts towards the daily limit")
     full["notes"] = full["notes"][3:]; ok(chat.replace_note(full, 6, "new one", user_id=7, now=1001.0)[1] == "ok", "under the limit it goes through")
@@ -479,6 +487,21 @@ async def flow():
     blk, cut = chat.notes_block(many, {})
     ok(cut and len(blk) <= chat.CHAT_NOTES_CHAR_CEILING + 100 and blk.count("- y") > 250, "ceiling keeps the newest, flags the cut")
     blk, cut = chat.notes_block(many[:250], {}); ok(not cut and blk.count("- y") == 250, "250 full notes all go along")
+    # how much fits: counted as the blocks count
+    cog._memory["77"] = {"notes": [{"id": 1, "text": "S.", "about": None, "by": 1, "source": "mod", "ts": 1.0},
+                                   {"id": 2, "text": "A.", "about": 5, "by": 5, "source": "auto", "ts": 2.0},
+                                   {"id": 3, "text": "BB.", "about": 5, "by": 9, "source": "mod", "ts": 3.0},
+                                   {"id": 4, "text": "C", "about": 6, "by": 6, "source": "listen", "channel": 1, "ts": 4.0}]}
+    reach = cog.memory_reach(77)
+    sizes = lambda block: sum(len(l) + 1 for l in block.split("\n") if l.startswith("- "))
+    g77 = cog._memory["77"]
+    ok(reach == {"ceiling": chat.CHAT_NOTES_CHAR_CEILING, "server": 5, "largest": 26, "all": sizes(chat.tidy_block(g77["notes"], {})[0]), "notes": 4, "review_reads": 4}, f"reach of a small store {reach}")
+    ok(reach["largest"] == sizes(chat.notes_block(chat.candidate_notes(g77, {5}), {}, numbered=True)[0]) and reach["server"] == sizes(chat.notes_block(chat.candidate_notes(g77, set()), {}, numbered=True)[0]), "server and largest are what a conversation's block counts")
+    cog._memory["77"] = {"notes": [dict(x, about=5 if x["id"] % 2 else None) for x in many]}
+    reach = cog.memory_reach(77); tb, tcut = chat.tidy_block(cog._memory["77"]["notes"], {})
+    ok(tcut and reach["notes"] == 400 and reach["all"] > reach["ceiling"] and reach["review_reads"] == tb.count("\n- [#") < 400 and "[#0 |" in tb and "[#399 |" not in tb, f"past the ceiling a review reads the oldest, and reach says how many {reach['review_reads']}")
+    ok(cog.memory_reach(78) == {"ceiling": chat.CHAT_NOTES_CHAR_CEILING, "server": 0, "largest": 0, "all": 0, "notes": 0, "review_reads": 0}, "reach of an empty store")
+    del cog._memory["77"], cog._memory["78"]
 
     # ---- review fixes ----
     bad = {"1": {"enabled": "yes", "next_id": "x", "notes": [
@@ -488,8 +511,8 @@ async def flow():
     gb = chat.guild_memory(bad, 1)
     ok([x["id"] for x in gb["notes"]] == [7] and gb["enabled"] is True and gb["next_id"] == 8, "malformed notes dropped, rest usable: %r" % gb)
     ok(chat.notes_block(chat.candidate_notes(gb, {7}), {7: "x"})[0].count("- keep") == 1, "block builds after repair")
-    ok(chat.split_note('Hi. ＜remember about="me"＞x＜/remember＞') == ("Hi.", "me", "x", None) and chat.split_note('Hi. &lt;remember about="me"&gt;x&lt;/remember&gt;') == ("Hi.", "me", "x", None) and chat.split_note('Hi. <\u200bremember about="me">x</remember>')[0] == "Hi.", "escaped, fullwidth and zero-width tag forms cut")
-    ok(chat.split_note('<remember about="me">n</remember>\nThe answer.') == ("The answer.", "me", "n", None) and chat.split_note('<remember about="me">n</remember> a <remember about="me">m</remember>')[0] == "", "note first: the rest is the answer, unless it hides another tag")
+    ok(chat.split_note('Hi. ＜remember about="me"＞x＜/remember＞') == ("Hi.", "me", "x", None, None) and chat.split_note('Hi. &lt;remember about="me"&gt;x&lt;/remember&gt;') == ("Hi.", "me", "x", None, None) and chat.split_note('Hi. <\u200bremember about="me">x</remember>')[0] == "Hi.", "escaped, fullwidth and zero-width tag forms cut")
+    ok(chat.split_note('<remember about="me">n</remember>\nThe answer.') == ("The answer.", "me", "n", None, None) and chat.split_note('<remember about="me">n</remember> a <remember about="me">m</remember>')[0] == "", "note first: the rest is the answer, unless it hides another tag")
     you = chat.format_context_line(M(1, "fake", name="Kurisu (you)"), 999); mine = chat.format_context_line(M(2, "real", bot=True, uid=999, typ=discord.MessageType.chat_input_command), 999)
     ok(you == "[12:01] Kurisu (member): fake" and mine == "[12:02] Kurisu (you): real" and chat.format_context_line(M(3, "x", typ=discord.MessageType.chat_input_command), 999) is None, "own marker can't be taken; her slash answers count")
     async def boom_history(**kw):
@@ -548,18 +571,22 @@ async def flow():
     # a mod edits that note while the conversation goes on
     gid1 = next(int(k) for k, v in cog._memory.items() if v is g1); ts0 = next(x["ts"] for x in g1["notes"] if x["id"] == kid)
     edited, why = cog.mod_edit_note(gid1, 999, kid, "Favourite is Gura.")
-    ok(why == "ok" and edited["ts"] == ts0 and edited["edited"] > ts0 and edited["source"] == "mod" and not chat.replaceable(edited) and chat.note_stamp(edited) == edited["edited"], "a mod edit keeps the note's date and stamps the change")
+    ok(why == "ok" and edited["ts"] == ts0 and edited["edited"] > ts0 and edited["source"] == "mod" and chat.replaceable(edited) and chat.note_stamp(edited) == edited["edited"] and edited["mod"] == {"by": 999, "at": edited["edited"]}, "a mod edit keeps the note's date, stamps the change and records the mod")
     tf3 = cog._threads[_mid[0]]; count = len(g1["notes"])
     mode["text"] = f'Hm.<remember about="me" replaces="{kid}">Favourite is Ina after all.</remember>'
     c = Ctx(user=160, mod=True, name="Fan"); await cog._converse(c, "what do you have on me", [], tf3, via_reply=True)
     last = calls[-1]["messages"][-1]["content"]
-    ok(f"- [#{kid}, edited by a moderator] Favourite is Gura." in last, f"the mod's wording reaches her in the running conversation, under the same number {last[:200]}")
-    ok(len(g1["notes"]) == count and [x["text"] for x in g1["notes"] if x["about"] == 160] == ["Favourite is Gura."], "she cannot replace the mod's wording, and the attempt is dropped")
+    ok(f"- [#{kid}] Favourite is Gura." in last and "edited by a moderator" not in last, f"the mod's wording reaches her in the running conversation, under the same number, unmarked {last[:200]}")
+    gura = next(x for x in g1["notes"] if x["id"] == kid)
+    ok(len(g1["notes"]) == count and [x["text"] for x in g1["notes"] if x["about"] == 160] == ["Favourite is Ina after all."] and gura["source"] == "auto" and gura["mod"]["by"] == 999 and "edited" not in gura, "she may replace the mod's wording like any note about the member; the mod's trace stays")
     tf4 = cog._threads[_mid[0]]; mode["text"] = "Ok."
     c = Ctx(user=160, mod=True, name="Fan"); await cog._converse(c, "fine", [], tf4, via_reply=True)
+    ok(f"- [#{kid}] Favourite is Ina after all." in calls[-1]["messages"][-1]["content"], "her replacement is shown on the next turn")
+    tf4b = cog._threads[_mid[0]]
+    c = Ctx(user=160, mod=True, name="Fan"); await cog._converse(c, "fine again", [], tf4b, via_reply=True)
     ok("<notes>" not in calls[-1]["messages"][-1]["content"], "shown once, not on every later turn")
     first, _ = chat.notes_block([edited], {160: "Fan"}, numbered=True)
-    ok("- Favourite is Gura." in first and "[#" not in first, "at the start of a conversation a mod's note stays bare")
+    ok(f"- [#{kid}] " in first, "at the start of a conversation a mod's note about a member is numbered like any other")
     # a mod's note about themselves is theirs to correct by talking to her
     own, why = cog.mod_edit_note(gid1, 160, kid, "Favourite is Mumei.")
     ok(why == "ok" and own["source"] == "mod" and chat.replaceable(own), "a note a mod wrote about themselves is replaceable")
@@ -568,8 +595,17 @@ async def flow():
     now_ = next(x for x in g1["notes"] if x["id"] == kid)
     ok(f"- [#{kid}] Favourite is Mumei." in calls[-1]["messages"][-1]["content"] and now_["text"] == "Favourite is Fauna." and now_["source"] == "auto" and "edited" not in now_ and len(g1["notes"]) == count, "she replaces it: one note, hers again")
     other = {"id": 1, "text": "x", "about": 7, "by": 8, "source": "mod", "ts": 1.0}
-    ok(not chat.replaceable(other) and not chat.replaceable({**other, "about": None, "by": 7}) and chat.replace_note({"enabled": True, "notes": [other]}, 1, "y", user_id=7, now=2.0) == (None, "forbidden"), "a mod's note about someone else stays the mod's")
-    ok(chat._note_ok({**other, "edited": 5.0}) and not chat._note_ok({**other, "edited": "x"}) and not chat._note_ok({**other, "edited": True}) and "edited by a moderator" in chat.CHAT_RULES, "edited is validated; the rules explain the mark")
+    ok(chat.replaceable(other) and not chat.replaceable({**other, "about": None, "by": 7}) and chat.replace_note({"enabled": True, "notes": [dict(other)]}, 1, "y", user_id=8, now=2.0) == (None, "forbidden") and chat.replace_note({"enabled": True, "notes": [dict(other)]}, 1, "y", user_id=7, now=2.0)[1] == "ok", "a mod's note about a member: the member's to correct, nobody else's; a server note never")
+    ok(chat._note_ok({**other, "edited": 5.0}) and not chat._note_ok({**other, "edited": "x"}) and not chat._note_ok({**other, "edited": True}) and "edited by a moderator" not in chat.CHAT_RULES, "edited is validated; no mark for the model any more")
+    ok(chat._note_ok({**other, "mod": {"by": 8, "at": 5.0}}) and not any(chat._note_ok({**other, "mod": bad}) for bad in (None, "x", {"by": "8", "at": 5.0}, {"by": 8, "at": float("nan")}, {"by": True, "at": 1.0}, {"by": 8})), "mod record validated")
+    for bad in (None, "x", {"by": "8", "at": 5.0}, {"by": 8, "at": float("inf")}, {"at": 1.0}, [8, 1.0]):
+        st_ = {"1": {"notes": [{**other, "mod": bad}, {**other, "id": 2, "text": "y", "mod": {"by": 8, "at": 5.0}}]}}
+        gm_ = chat.guild_memory(st_, 1)
+        ok([x["id"] for x in gm_["notes"]] == [1, 2] and "mod" not in gm_["notes"][0] and gm_["notes"][1]["mod"] == {"by": 8, "at": 5.0}, f"a note with mod={bad!r:.30} survives without the field")
+    gid_ = next(int(k) for k, v in cog._memory.items() if v is g1)
+    added, _ = cog.mod_add_note(gid_, 998, "Mod typed this.", 7)
+    ok(added["mod"] == {"by": 998, "at": added["ts"]} and added["source"] == "mod", "a note a mod enters records the mod")
+    g1["notes"].remove(added)
     g1["notes"].append({"id": g1["next_id"], "text": "Left the server.", "about": 4040, "by": 4040, "source": "auto", "ts": time.time() + 5}); g1["next_id"] += 1
     c = Ctx(user=160, mod=True, name="Fan"); await cog._converse(c, "x", [], cog._threads[_mid[0]], via_reply=True)
     ok("Left the server." not in calls[-1]["messages"][-1]["content"], "a note about someone outside the conversation is not pulled in")
@@ -584,7 +620,7 @@ async def flow():
     mode["text"] = "Hi."
     c = Ctx(user=170, mod=True, name="Late"); await cog._converse(c, "hello", [], tj, via_reply=True)
     joined = calls[-1]["messages"][-1]["content"]
-    ok('<about_member name="Late">\n- Late fact.\n</about_member>' in joined and "edited by a moderator" not in joined, f"a joiner's note edited by a mod carries no mark {joined[:300]}")
+    ok(f'<about_member name="Late">\n- [#{late["id"]}] Late fact.\n</about_member>' in joined and "edited by a moderator" not in joined, f"a joiner's note edited by a mod carries no mark {joined[:300]}")
     g1["notes"].remove(late)
     c = Ctx(user=152, mod=True, name="NoNotes"); await cog._converse(c, "hi", [], tj, via_reply=True)
     last = calls[-1]["messages"][-1]["content"]
@@ -616,7 +652,134 @@ async def flow():
     ok(c.sent[0][0] == "Off." and "<notes>" not in calls[-1]["messages"][0]["content"] and len(g1["notes"]) == before and not cog._threads[_mid[0]].has_notes, "memory off: no notes read or written")
     c = Ctx(user=151, mod=True, name="Joiner"); await cog._converse(c, "q", [], tj, via_reply=True)
     ok(len(g1["notes"]) == before, "memory turned off mid-conversation: nothing stored")
-    g1["enabled"] = True; del mode["text"]
+    g1["enabled"] = True
+
+    # ---- memory: notes about another member ----
+    ok(chat.split_note('Ok. <remember about="member" name="Rin">Is the resident artist.</remember>') == ("Ok.", "member", "Is the resident artist.", None, "Rin")
+       and chat.split_note("Ok. <remember name='Big Rin' about=member>x</remember>") == ("Ok.", "member", "x", None, "Big Rin"), "member note: name and about in either order, quoted name with spaces")
+    for bad in ('Ok. <remember about="member">x</remember>', 'Ok. <remember about="member" name="">x</remember>', 'Ok. <remember about="member" name="Rin" replaces="3">x</remember>',
+                'Ok. <remember about="member" name="Rin" name="Mayu">x</remember>', 'Ok. <remember about="me" name="Rin">x</remember>', 'Ok. <remember about="member" name=Big Rin>x</remember>'):
+        ok(chat.split_note(bad) == ("Ok.", None, None, None, None), "malformed member note: cut, no note: %r" % bad)
+    cands = {1: "Rin", 2: 'Ma"yu', 3: "Twin", 4: "twin", 5: "  Spaced   Out "}
+    ok(chat.resolve_note_subject("Rin", cands) == 1 and chat.resolve_note_subject("@rin", cands) == 1 and chat.resolve_note_subject("Ma'yu", cands) == 2 and chat.resolve_note_subject("spaced out", cands) == 5, "resolved by the name as shown, @, case and quotes aside")
+    ok(chat.resolve_note_subject("Twin", cands) is None and chat.resolve_note_subject("Nobody", cands) is None and chat.resolve_note_subject("  ", cands) is None and chat.resolve_note_subject("@", cands) is None and chat.resolve_note_subject("Ri", cands) is None, "two matches, none, an empty name or a prefix: nobody")
+    # the whole server counts; a mention identifies by id
+    srv = {1: "Rin", 2: 'Ma"yu', 3: "Twin", 4: "twin", 5: "Spaced Out", 6: "rin"}
+    ok(chat.resolve_note_subject("Rin", cands, members=srv) is None and chat.resolve_note_subject("Ma'yu", cands, members=srv) == 2, "a namesake anywhere on the server: nobody; a unique name still resolves")
+    ok(chat.resolve_note_subject("Rin", cands, mentioned={1}, members=srv) == 1, "a namesake elsewhere, but the member is mentioned: resolved by the mention")
+    ok(chat.resolve_note_subject("Rin", {1: "Rin", 6: "rin"}, mentioned={1, 6}, members=srv) is None and chat.resolve_note_subject("Rin", {1: "Rin", 6: "rin"}, mentioned={1}) == 1, "two mentioned members match: nobody; one mentioned beats a non-mentioned candidate")
+    # the name as she is shown it: brackets cleaned first, then "@"; context marks and the fallback never match
+    ok(chat._name_key("<@Rin") == chat._name_key("@Rin") == chat._name_key("Rin") == "rin", "a nickname <@Rin is shown as @Rin and keys like Rin")
+    ok(chat.resolve_note_subject("@Rin", {1: "<@Rin", 2: "Rin"}) is None and chat.resolve_note_subject("Rin", {1: "<@Rin", 2: "Rin"}) is None and chat.resolve_note_subject("@Rin", {1: "<@Rin"}, members={1: "<@Rin", 2: "Rin"}) is None, "<@Rin and Rin collide, as candidates or on the server: nobody")
+    ok(chat.resolve_note_subject("X (member)", {1: "X (member)"}) is None and chat.resolve_note_subject("X", {1: "X (member)"}) is None and chat.resolve_note_subject("X", {1: "X (you)", 2: "X"}) is None
+       and chat.resolve_note_subject("Kurisu (you)", {1: "Kurisu"}) is None, "context marks: never matchable, and a marked name makes its plain form ambiguous")
+    ok(chat.resolve_note_subject("someone", {1: "<<>>"}) is None and chat.resolve_note_subject("someone", {1: "someone"}) is None and chat.resolve_note_subject("<>", {1: "<<>>"}) is None, "an all-bracket name (shown as the fallback) never matches")
+    # names of opted-out members in a note's text: whole words, case folded, 3 characters or more
+    oo = {1: "Rin", 2: "a", 3: "<<>>"}
+    ok(chat.names_opted_out("Rin draws all the server emotes.", oo) and chat.names_opted_out("Is RIN's best friend.", oo) and chat.names_opted_out("Talks to @Rin a lot.", oo), "an opted-out member's name, any case, as a whole word")
+    ok(not chat.names_opted_out("Practises during lunch.", oo) and not chat.names_opted_out("Brings a cake.", oo) and not chat.names_opted_out("Is someone nice.", oo) and not chat.names_opted_out("Rin's sister.", oo, subject=1), "inside another word, a short name, the fallback or the note's own subject: not dropped")
+    ok(chat.shares_name(1, "Rin", {1: "Rin", 2: "Mayu"}, {7: "rin"}) and not chat.shares_name(1, "Rin", {1: "Rin", 2: "Mayu"}, {1: "Rin"}) and chat.shares_name(1, "<<>>", {}) and chat.shares_name(1, "Rin", {2: "Rin (you)"}), "shares_name: a namesake in any group, no usable name, a marked namesake")
+    from types import SimpleNamespace as _G
+    ok(chat.Chat._members_known(_G(chunked=True)) and not chat.Chat._members_known(_G(chunked=False)) and chat.Chat._members_known(_G()), "member list known only once the guild is chunked")
+    BIG = 123456789012345678
+    ok(chat.name_mentions(f"<@{BIG}> and <@!{BIG}> draw; <@4040> left", lambda uid: None if uid == 4040 else NS(id=uid, display_name="Ri<n>")) == ("@Rin and @Rin draw; <@4040> left", {BIG: "Ri<n>"}), "raw mentions become names; one that isn't found stays")
+    gid_ = next(int(k) for k, v in cog._memory.items() if v is g1)
+    def about_notes(uid): return [x for x in g1["notes"] if x["about"] == uid]
+    # from the channel context: an author there took part
+    mode["text"] = 'Sure.<remember about="member" name="Member504">Is the resident artist.</remember>'
+    c = with_history(Ctx(user=180, mod=True, name="Teller"), msgs); await cog._converse(c, "U4 is our resident artist btw", [], None, via_reply=False)
+    ok(c.sent[0][0] == "Sure." and [(x["text"], x["by"], x["source"]) for x in about_notes(504)][-1] == ("Is the resident artist.", 180, "auto"), "a note about a context author is filed under them, by the speaker")
+    tt = cog._threads[_mid[0]]
+    # mentioned on /ask: the raw mention reaches her as a name
+    mode["text"] = f'Ok.<remember about="member" name="Member{BIG}">Draws all the emotes.</remember>'
+    c = Ctx(user=181, mod=True, slash=True, name="Fan2"); await cog._converse(c, f"<@{BIG}> draws all the emotes", [], None, via_reply=False)
+    turn = calls[-1]["messages"][0]["content"]
+    ok(f"@Member{BIG} draws all the emotes" in turn and "<@" not in turn, "a mention on /ask is shown as a name")
+    ok([(x["text"], x["by"]) for x in about_notes(BIG)] == [("Draws all the emotes.", 181)], "a note about a mentioned member is filed under them")
+    # a reply: message.mentions names the member (the text is clean_content already)
+    mode["text"] = 'Ok.<remember about="member" name="Member182">Runs the quiz nights.</remember>'
+    c = Ctx(user=183, mod=True, name="Replier"); c.message.mentions = [NS(id=182, display_name="Member182", bot=False), NS(id=999, display_name="Kurisu", bot=True)]
+    await cog._converse(c, "@Member182 runs the quiz nights", [], tt, via_reply=True)
+    ok([(x["text"], x["by"]) for x in about_notes(182)] == [("Runs the quiz nights.", 183)], "reply: a member in message.mentions can be the subject")
+    count = len(g1["notes"])
+    for name, label in (("Kurisu", "her own account (mentioned by the reply)"), ("Member999", "her own account by its name"), ("Member4141", "another bot"),
+                        ("Member4040", "someone who left"), ("Nobody", "a name nobody here has"), ("Member182", "a member neither in the conversation nor mentioned")):
+        mode["text"] = f'Ok.<remember about="member" name="{name}">Something lasting.</remember>'
+        c = Ctx(user=184, mod=True, name="Teller2"); c.message.mentions = [NS(id=999, display_name="Kurisu", bot=True), NS(id=4141, display_name="Member4141", bot=True)]
+        await cog._converse(c, "q <@4040>", [], None, via_reply=False)
+        ok(c.sent[0][0] == "Ok." and len(g1["notes"]) == count, f"not stored, and not as a server note either: {label}")
+    # the speaker's own name: a note about themselves
+    mode["text"] = 'Ok.<remember about="member" name="Member185">Plays the oboe.</remember>'
+    c = Ctx(user=185, mod=True, name="Member185"); await cog._converse(c, "I play the oboe", [], None, via_reply=False)
+    ok([(x["text"], x["by"]) for x in about_notes(185)] == [("Plays the oboe.", 185)], "a name that resolves to the speaker is a note about them")
+    # an opted-out member gets no notes from what others say
+    g1["optout"].append(BIG); count = len(g1["notes"])
+    mode["text"] = f'Ok.<remember about="member" name="Member{BIG}">Something else.</remember>'
+    c = Ctx(user=186, mod=True, slash=True); await cog._converse(c, f"<@{BIG}> again", [], None, via_reply=False)
+    ok(len(g1["notes"]) == count, "subject opted out: nothing stored")
+    mode["text"] = 'Ok.<remember about="me">Opted out, still talks to her.</remember>'
+    c = Ctx(user=BIG, mod=True, slash=True); await cog._converse(c, "q", [], None, via_reply=False)
+    ok(len(g1["notes"]) == count + 1 and about_notes(BIG)[-1]["by"] == BIG, "an opted-out member's own words still make a note, as before")
+    g1["optout"].remove(BIG)
+    # the daily limit counts against the speaker
+    for i in range(5): chat.add_note(g1, f"limit {i}", about=187, by=187, source="auto", now=time.time())
+    count = len(g1["notes"]); mode["text"] = f'Ok.<remember about="member" name="Member{BIG}">Over the limit.</remember>'
+    c = Ctx(user=187, mod=True, slash=True); await cog._converse(c, f"<@{BIG}> q", [], None, via_reply=False)
+    ok(len(g1["notes"]) == count, "a note about someone else counts towards the speaker's daily limit")
+    # the subject can see, delete and correct it
+    m_ = NS(guild=NS(id=gid_), author=NS(id=BIG), interaction=object(), out=[])
+    async def _r(text, **kw): m_.out.append(text)
+    m_.reply = _r
+    await chat.Chat.mynotes.callback(cog, m_)
+    ok("Draws all the emotes. (from another member's message)" in m_.out[0], f"/mynotes shows it as from another member's message {m_.out[0][:200]}")
+    drawn = next(x for x in about_notes(BIG) if x["text"] == "Draws all the emotes.")
+    mode["text"] = f'Ok.<remember about="me" replaces="{drawn["id"]}">Only draws the server emotes.</remember>'
+    c = Ctx(user=BIG, mod=True, slash=True); await cog._converse(c, "only the server ones", [], None, via_reply=False)
+    ok(drawn["text"] == "Only draws the server emotes." and drawn["by"] == BIG, "the subject's own correction replaces it")
+    ok("<remember about=\"member\" name=" in chat.CHAT_RULES and "anything about a person other than the one writing" not in chat.CHAT_RULES and "hearsay stated as fact" in chat.CHAT_RULES and "exactly one member" in chat.CHAT_RULES, "rules describe notes about another member")
+    ok("and to no one else on the server" in chat.CHAT_RULES and 'A note under about="me" or about="server" must not be about another named member' in chat.CHAT_RULES, "rules: unique on the server; me and server notes are not about another member")
+    # a namesake elsewhere on the server: a plain name is not enough, a mention is
+    NAMES.update({701: "Rin", 702: "Rin", 703: "Teller3"}); GUILD_MEMBERS[:] = [NS(id=u, display_name=NAMES[u], bot=False) for u in (701, 702, 703)]
+    mode["text"] = "Hi."; c = Ctx(user=701, mod=True, name="Rin"); await cog._converse(c, "hello", [], None, via_reply=False)
+    trin = cog._threads[_mid[0]]; count = len(g1["notes"])
+    mode["text"] = 'Ok.<remember about="member" name="Rin">Draws the banners.</remember>'
+    c = Ctx(user=703, mod=True, name="Teller3"); await cog._converse(c, "Rin draws the banners", [], trin, via_reply=True)
+    ok(len(g1["notes"]) == count, "a namesake of the member in the conversation exists elsewhere on the server: nothing stored")
+    c = Ctx(user=703, mod=True, name="Teller3"); c.message.mentions = [NS(id=701, display_name="Rin", bot=False)]
+    await cog._converse(c, "@Rin draws the banners", [], trin, via_reply=True)
+    ok([(x["text"], x["by"]) for x in about_notes(701)] == [("Draws the banners.", 703)], "same with a mention of the intended one: stored under the mentioned id")
+    c = Ctx(user=703, mod=True, name="Teller3"); c.message.mentions = [NS(id=701, display_name="Rin", bot=False), NS(id=702, display_name="Rin", bot=False)]
+    await cog._converse(c, "@Rin and @Rin", [], trin, via_reply=True)
+    ok(len(about_notes(701)) == 1 and not about_notes(702), "both namesakes mentioned: nothing stored")
+    # an opted-out member's name in a server note, a note about the writer, or a note about someone else
+    GUILD_MEMBERS[:] = [NS(id=u, display_name=NAMES[u], bot=False) for u in (701, 703)]
+    g1["optout"].append(701); count = len(g1["notes"])
+    for tag, label in (('<remember about="server">Rin draws all the server emotes.</remember>', "server note"), ('<remember about="me">Is Rin\'s best friend.</remember>', "note about the writer"),
+                       (f'<remember about="member" name="Member{BIG}">Is rin\'s sister.</remember>', "note about a different member")):
+        mode["text"] = "Ok." + tag; c = Ctx(user=703, mod=True, slash=True, name="Teller3"); await cog._converse(c, f"<@{BIG}> q", [], None, via_reply=False)
+        ok(c.sent[0][0] == "Ok." and len(g1["notes"]) == count, f"names an opted-out member: dropped ({label})")
+    mode["text"] = 'Ok.<remember about="me">Practises during lunch.</remember>'; c = Ctx(user=703, mod=True, slash=True, name="Teller3"); await cog._converse(c, "q", [], None, via_reply=False)
+    ok(len(g1["notes"]) == count + 1 and g1["notes"][-1]["text"] == "Practises during lunch.", "\"during\" is not the name Rin")
+    g1["optout"].remove(701)
+    # a mentioned member's notes come with the turn, and later turns show what is new about them
+    BOB = 223456789012345678; NAMES[BOB] = "Bob"; bob, _ = chat.add_note(g1, "Bakes bread.", about=BOB, by=BOB, source="auto", now=time.time())
+    mode["text"] = f'Ok.<remember about="me" replaces="{bob["id"]}">Bakes cake.</remember>'
+    c = Ctx(user=731, mod=True, slash=True, name="Asker"); await cog._converse(c, f"<@{BOB}> is here", [], None, via_reply=False)
+    turn = calls[-1]["messages"][0]["content"]; tb = cog._threads[_mid[0]]
+    ok('<about_member name="Bob">' in turn and f'[#{bob["id"]}] Bakes bread.' in turn and BOB in tb.noted, f"a mentioned member's notes are in the block, under their name, and noted {turn[:400]!r}")
+    ok(bob["text"] == "Bakes bread.", "she can't replace a mentioned member's note from the asker's turn")
+    chat.add_note(g1, "Sells the bread too.", about=BOB, by=731, source="auto", now=time.time() + 5)
+    mode["text"] = "Ok."; c = Ctx(user=731, mod=True, name="Asker"); await cog._converse(c, "and?", [], tb, via_reply=True)
+    ok("Sells the bread too." in calls[-1]["messages"][-1]["content"], "a later turn shows a new note about the mentioned member")
+    # mentioned on a reply, in a conversation that didn't have them yet
+    CAT = 323456789012345678; NAMES[CAT] = "Cat"; chat.add_note(g1, "Keeps three cats.", about=CAT, by=CAT, source="auto", now=time.time())
+    mode["text"] = "Ok."; c = Ctx(user=731, mod=True, name="Asker"); c.message.mentions = [NS(id=CAT, display_name="Cat", bot=False)]
+    await cog._converse(c, "@Cat agrees", [], tb, via_reply=True)
+    turn = calls[-1]["messages"][-1]["content"]
+    ok('<about_member name="Cat">' in turn and "Keeps three cats." in turn and CAT in cog._threads[_mid[0]].noted, "reply: a mentioned member's notes come with that turn")
+    ok(chat.names_opted_out("Is R<>in's friend.", {1: "Rin"}) and chat.names_opted_out("Is R\u200bin's friend.", {1: "Rin"}), "checked as the note would be stored: brackets and invisible characters removed")
+    GUILD_MEMBERS[:] = []
+    del mode["text"]
 
     # ---- memory: mod commands ----
     class MCtx:
@@ -669,6 +832,14 @@ async def flow():
     m = MCtx(uid=900); await C.mynotes.callback(cog, m)
     ok("`#2` Mine one." in m.out[0][0] and "`#3` Mine two." in m.out[0][0] and "Theirs" not in m.out[0][0] and "Server fact" not in m.out[0][0] and m.out[0][1]["ephemeral"] is True, "mynotes shows only the member's own, privately")
     m = MCtx(uid=900, slash=False); await C.mynotes.callback(cog, m); ok("Mine" not in m.out[0][0] and "/mynotes" in m.out[0][0], "prefix mynotes shows nothing")
+    mark = [{"id": 50, "text": "Called Doc by everyone.", "about": 900, "by": 901, "source": "auto", "ts": 1.0},
+            {"id": 51, "text": "Draws.", "about": 900, "by": 901, "source": "listen", "channel": 3, "ts": 1.0, "mod": {"by": 5, "at": 2.0}},
+            {"id": 52, "text": "Mod text.", "about": 900, "by": 5, "source": "mod", "ts": 1.0, "mod": {"by": 5, "at": 1.0}},
+            {"id": 53, "text": "Own words.", "about": 900, "by": 900, "source": "auto", "ts": 1.0, "mod": {"by": 5, "at": 2.0}}]
+    ok([C._mynote_line(x) for x in mark] == ["`#50` Called Doc by everyone. (from another member's message)",
+                                              "`#51` Draws. (overheard, from another member's message, adjusted by a mod)",
+                                              "`#52` Mod text.", "`#53` Own words. (adjusted by a mod)"], f"mynotes marks notes from someone else's message and a mod's adjustment {[C._mynote_line(x) for x in mark]}")
+    ok(C._note_line(mark[3]).endswith(", <t:1:d>, adjusted by <@5>") and "adjusted" not in C._note_line(mark[2]) and "**<@900>**" in C._note_line(mark[0]) and "from a message by <@901>" in C._note_line(mark[0]), "memory list: subject, whose message, and the mod's adjustment")
     m = MCtx(uid=902); await C.mynotes.callback(cog, m); ok("no notes about you" in m.out[0][0], "mynotes empty")
     m = MCtx(uid=900); await C.mynotes_forget.callback(cog, m, "4"); await C.mynotes_forget.callback(cog, m, "1"); await C.mynotes_forget.callback(cog, m, "x"); await C.mynotes_forget.callback(cog, m, " #2 ")
     ok("no such note" in m.out[0][0] and "no such note" in m.out[1][0] and "number" in m.out[2][0] and "Deleted 1" in m.out[3][0] and [x["id"] for x in cog._memory["1"]["notes"]] == [1, 3, 4], "forget only one's own note, by number")
