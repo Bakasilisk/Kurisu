@@ -72,7 +72,7 @@ async def main():
               ("PUT", f"{G}/memory/channels/80", {"excluded": True}), ("POST", f"{G}/memory/listen", {}),
               ("GET", f"{G}/memory/listen", None), ("GET", f"{G}/memory/listen/report", None),
               ("GET", f"{G}/memory/tidy", None), ("POST", f"{G}/memory/tidy", {}), ("POST", f"{G}/memory/tidy/abc", {"action": "dismiss"}),
-              ("POST", f"{G}/memory/tidy/abc", {"action": "nope"})]
+              ("POST", f"{G}/memory/tidy/abc", {"action": "nope"}), ("PUT", f"{G}/memory/optout/{PLEB}/names", {"names": ["Pleb"]})]
     for method, path, body in routes:
         sep = "&" if "?" in path else "?"
         def variant(uid):
@@ -91,7 +91,7 @@ async def main():
             ok(st == 403, f"{method} {path} query cannot override body: {st}")
             st, _ = await call(method, path + f"?requested_by={MOD}", dict(body))
             ok(st == 400, f"{method} {path} query ignored on body route: {st}")
-    ok(c._memory.get("500", {}).get("notes", []) == [] and c._memory.get("500", {}).get("enabled", True) is True and c._memory.get("500", {}).get("listen_exclude", []) == [] and c._memory.get("500", {}).get("listen_runs", []) == [] and c._listening == set() and c._tidying == set() and c._memory.get("500", {}).get("tidy") is None and c._memory.get("500", {}).get("tidy_dismissed", []) == [] and not api._tidy_tasks, "nothing changed by refused calls")
+    ok(c._memory.get("500", {}).get("notes", []) == [] and c._memory.get("500", {}).get("enabled", True) is True and c._memory.get("500", {}).get("listen_exclude", []) == [] and c._memory.get("500", {}).get("listen_runs", []) == [] and c._listening == set() and c._tidying == set() and c._memory.get("500", {}).get("tidy") is None and c._memory.get("500", {}).get("tidy_dismissed", []) == [] and not api._tidy_tasks and c._memory.get("500", {}).get("optout_names", {}) == {}, "nothing changed by refused calls")
     # owner without membership rights passes
     ok((await call("GET", f"{G}/memory?requested_by={OWNER}"))[0] == 200, "owner allowed")
     ok((await call("GET", f"/api/guilds/600/memory?requested_by={OWNER}"))[0] == 200, "owner allowed in guild they are not in")
@@ -315,8 +315,37 @@ async def main():
     st, d = await call("GET", f"{G}/memory/tidy{MQ}"); dup2 = d["suggestions"][0]
     st, d = await call("POST", f"{T}/{dup2['key']}", {"requested_by": MOD, "action": "apply"})
     ok(st == 200 and d == {"ok": True, "action": "apply", "deleted": [52, 53], "note": None} and [x["id"] for x in mem["notes"] if x["about"] == PLEB] == [55], f"apply a duplicate rule: a deletion, note null {d}")
+    # --- opted-out members and their names
+    st, d = await call("GET", f"{G}/memory{MQ}"); ok(st == 200 and d["optout"] == [], "optout: an empty list while nobody opted out")
+    members[PLEB].name = "pleb_acc"; members[PLEB].global_name = "Plebby"
+    mem["optout"] = [GONE, PLEB, BIG, MOD]
+    mem["optout_names"] = {str(PLEB): {"self": ["Pleb One"], "mod": [], "seen": ["Old Pleb"]}, str(GONE): {"self": [], "mod": ["Ghost"], "seen": []}}
+    st, d = await call("GET", f"{G}/memory{MQ}")
+    ok(st == 200 and d["optout"] == [
+        {"id": str(MOD), "name": "user2", "present": True, "shown": ["user2"], "self": [], "mod": [], "seen": []},
+        {"id": str(PLEB), "name": "user3", "present": True, "shown": ["user3", "pleb_acc", "Plebby"], "self": ["Pleb One"], "mod": [], "seen": ["Old Pleb"]},
+        {"id": str(GONE), "name": None, "present": False, "shown": [], "self": [], "mod": ["Ghost"], "seen": []},
+        {"id": str(BIG), "name": None, "present": False, "shown": [], "self": [], "mod": [], "seen": []},
+    ], f"optout: by display name, those who left last, ids as strings {d['optout']}")
+    O = lambda uid: f"{G}/memory/optout/{uid}/names"
+    st, d = await call("PUT", O(PLEB), {"requested_by": MOD, "names": [" Plebster ", "plebster", "<P>leb King"]})
+    ok(st == 200 and d == {"id": str(PLEB), "name": "user3", "present": True, "shown": ["user3", "pleb_acc", "Plebby"], "self": ["Pleb One"], "mod": ["Plebster", "Pleb King"], "seen": ["Old Pleb"]}
+       and mem["optout_names"][str(PLEB)]["mod"] == ["Plebster", "Pleb King"], f"PUT replaces the mod list, cleaned and without repeats, and answers the entry {d}")
+    st, d = await call("PUT", O(BIG), {"requested_by": MOD, "names": ["Big One"]})
+    ok(st == 200 and d["id"] == str(BIG) and d["mod"] == ["Big One"] and d["present"] is False and mem["optout_names"][str(BIG)] == {"self": [], "mod": ["Big One"], "seen": []}, f"a member who left: names can still be set, id beyond 2^53 as a string {d}")
+    st, d = await call("PUT", O(PLEB), {"requested_by": MOD, "names": []}); ok(st == 200 and d["mod"] == [] and d["self"] == ["Pleb One"], "an empty list clears the mod list only")
+    for bad in ({}, {"names": "Pleb"}, {"names": None}, {"names": [f"Name{i}" for i in range(11)]}, {"names": ["ab"]}, {"names": ["x" * 33]}, {"names": ["Fine", 5]}, {"names": ["<<ab>>"]}, {"names": ["Fine", "<@123456789012345678>"]}, {"names": ["123456789012345"]}):
+        st, d = await call("PUT", O(PLEB), {"requested_by": MOD, **bad}); ok(st == 400 and d == {"error": "invalid names"}, f"invalid names {bad}: {st} {d}")
+    ok(mem["optout_names"][str(PLEB)]["mod"] == [], "nothing changed by invalid names")
+    st, d = await call("PUT", O(PLEB), {"requested_by": MOD, "names": [f"Name{i}" for i in range(10)]}); ok(st == 200 and len(d["mod"]) == 10, "ten names are fine")
+    st, d = await call("PUT", O(OWNER), {"requested_by": MOD, "names": ["Owner"]}); ok(st == 404 and d == {"error": "unknown member"} and str(OWNER) not in mem["optout_names"], "not opted out: 404")
+    for uid in ("abc", "-3", "0", "1.5"):
+        st, d = await call("PUT", O(uid), {"requested_by": MOD, "names": ["Name"]}); ok(st == 400 and d == {"error": "invalid user id"}, f"bad user id {uid}: {st}")
+    ok((await call("PUT", O(PLEB), {"requested_by": PLEB, "names": ["Pleb"]}))[0] == 403 and len(mem["optout_names"][str(PLEB)]["mod"]) == 10, "needs manage server")
+    c.optout_state = None; st, d = await call("GET", f"{G}/memory{MQ}"); ok(st == 200 and "optout" not in d, "older cog: memory answers without optout"); del c.optout_state
+    mem["optout"] = []; mem["optout_names"] = {}; del members[PLEB].name, members[PLEB].global_name
     # a Chat cog loaded before these existed
-    for name, method, path, body in (("tidy_state", "GET", f"/memory/tidy{MQ}", None), ("tidy_review", "POST", "/memory/tidy", {"requested_by": MOD}), ("tidy_apply", "POST", "/memory/tidy/abc", {"requested_by": MOD, "action": "apply"}), ("tidy_dismiss", "POST", "/memory/tidy/abc", {"requested_by": MOD, "action": "dismiss"}),
+    for name, method, path, body in (("mod_set_optout_names", "PUT", f"/memory/optout/{PLEB}/names", {"requested_by": MOD, "names": []}), ("tidy_state", "GET", f"/memory/tidy{MQ}", None), ("tidy_review", "POST", "/memory/tidy", {"requested_by": MOD}), ("tidy_apply", "POST", "/memory/tidy/abc", {"requested_by": MOD, "action": "apply"}), ("tidy_dismiss", "POST", "/memory/tidy/abc", {"requested_by": MOD, "action": "dismiss"}),
                                      ("listen_now", "POST", "/memory/listen", {"requested_by": MOD}), ("listen_state", "GET", f"/memory/listen{MQ}", None), ("listen_report", "GET", f"/memory/listen/report{MQ}", None), ("listen_channels", "PUT", "/memory/channels/80", {"requested_by": MOD, "excluded": True})):
         setattr(c, name, None)
         st, d = await call(method, G + path, body); ok(st == 503 and d == {"error": "chat unavailable"}, f"older cog without {name}: {st}")

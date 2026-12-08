@@ -103,11 +103,13 @@ ok(chat.accept_listen_notes(NQ(2), nsrc, authors={5: "Teller", 6: "Rin", 7: "May
 ok(chat.accept_listen_notes(NQ(2), nsrc, authors={5: "Teller", 6: "Rin", 7: "Mayu"}, members={6: "Rin", 7: "Mayu", 9: "@rin"}) == [] and chat.accept_listen_notes(NQ(2), nsrc, authors={5: "Teller", 6: "<@Rin", 7: "Rin"}) == [], "a namesake elsewhere on the server, or a name shown alike (<@Rin vs Rin): nothing stored")
 ok(chat.accept_listen_notes(NQ(2), nsrc, authors={5: "Teller", 6: "<<>>", 7: "Mayu"}) == [] and chat.accept_listen_notes(NQ(2), nsrc, authors={5: "Teller", 6: "Rin", 7: "Rin (you)"}) == [], "a subject shown as the fallback, or with a namesake carrying a context mark: nothing stored")
 ok(chat.accept_listen_notes(NQ(0, "Likes tea."), nsrc, authors=two_rins, members={5: "Teller", 9: "teller"}) != [], "a note about the writer needs no unique name: the line says who")
-# opted-out members' names: not in a server note, a note about the writer, or a note about someone else
-oon = {9: "Rin"}
-ok(chat.accept_listen_notes(NQ(0, "Rin draws all the server emotes.", "server"), nsrc, optout_names=oon) == [] and chat.accept_listen_notes(NQ(0, "Is Rin's best friend."), nsrc, optout_names=oon) == []
-   and chat.accept_listen_notes(NQ(2, "Is rin's sister."), nsrc, authors={5: "Teller", 6: "Mayu", 7: "Kai"}, optout_names=oon) == [], "a note naming an opted-out member is dropped, whatever it is filed under")
-ok(chat.accept_listen_notes(NQ(0, "Practises during lunch."), nsrc, optout_names=oon) != [], "\"during\" is not the name Rin")
+# opted-out members' names: no longer decided here (the run asks the names check for every accepted note);
+# the literal rule the check falls back on covers all names of each member, in any note
+ok(chat.accept_listen_notes(NQ(0, "Rin draws all the server emotes.", "server"), nsrc) != [] and "optout_names" not in chat.accept_listen_notes.__code__.co_varnames, "accept_listen_notes applies no name rule of its own any more")
+oon = {9: ["Teller9", "Rin", "ab"]}
+ok(chat.names_opted_out("Rin draws all the server emotes.", oon) and chat.names_opted_out("Is Rin's best friend.", oon) and chat.names_opted_out("Is rin's sister.", oon, subject=6), "the literal rule: a note naming an opted-out member by any of their names, whatever it is filed under")
+ok(not chat.names_opted_out("Practises during lunch.", oon) and not chat.names_opted_out("Has ab muscles.", oon) and not chat.names_opted_out("Rin's sister.", oon, subject=9), "\"during\" is not the name Rin; a name under 3 characters and the note's own subject are ignored")
+ok(chat.names_hits("Okarin and Mayu", {1: ["Okabe", "Okarin"], 2: "Mayu", 3: ["Kurisu"]}) == [1, 2], "names_hits: every member any of whose names match")
 ok("A note about the writer (subject_line 0) or about the server must not be about another named member" in chat.LISTEN_RULES, "listen rules: writer and server notes are not about another member")
 ok("subject_line" in chat.LISTEN_RULES and "never note something a person said about someone else" not in chat.LISTEN_RULES and "hearsay stated as fact" in chat.LISTEN_RULES and "in anger or obviously in jest" in chat.LISTEN_RULES, "listen rules describe notes about another member")
 ok(not chat.listen_channel_ok(Chan(1), NS(default_role=EVERYONE, me=ME, nsfw_level=discord.NSFWLevel.age_restricted), set()) and chat.listen_channel_ok(Chan(1), NS(default_role=EVERYONE, me=ME, nsfw_level=discord.NSFWLevel.default), set()), "age-restricted server out")
@@ -153,6 +155,21 @@ fd = llm.feature_days(1, "Chat/listen", 7, now=T0)
 ok([r["day"] for r in fd] == [d(1), d(0)] and fd[0]["calls"] == 3 and fd[0]["input"] == 1_500_000 and fd[0]["output"] == 100_000 and fd[0]["cost"] == 14.0 and fd[1]["cost"] is None and fd[1]["calls"] == 1, f"feature_days: one feature of one guild per day, models summed, unknown price -> None {fd}")
 ok(llm.feature_days(None, "Chat/listen", 7, now=T0)[0]["calls"] == 3 and llm.feature_days(3, "Chat/listen", 7, now=T0) == [] and llm.feature_days(1, "Nope", 7, now=T0) == [] and len(llm.feature_days(1, "Chat/listen", 9, now=T0)) == 3, "feature_days: global scope, nothing on file, window")
 llm._stats.clear()
+
+# The names check (log_name "Chat/names") goes to its own stub, whatever llm.ask is at the time;
+# by default it fails, so the literal rule decides as before the check existed.
+names_calls = []; names_answer = {"v": "fail"}
+class Route:
+    def __getattr__(self, name): return getattr(llm, name)
+    async def ask(self, **kw):
+        if kw.get("log_name") != "Chat/names": return await llm.ask(**kw)
+        names_calls.append(kw)
+        v = names_answer["v"]
+        if callable(v): v = v(kw)
+        if asyncio.iscoroutine(v): v = await v
+        if v == "fail": raise llm.LLMUnavailable("service")
+        return v
+chat.llm = Route()
 
 # --- runs
 async def main():
@@ -332,10 +349,78 @@ async def main():
     ok(await c._listen_once(guild, NOW) == "ok" and len(mem["notes"]) == before + 1 and mem["notes"][-1]["about"] == 7, "(the same note without the namesake is stored)")
     result = NS(notes=[NS(line=2, about="server", text="User99 draws all the server emotes.", quote="about others 2", subject_line=0)])
     mem["optout"].append(99); due(); before = len(mem["notes"])
-    ok(await c._listen_once(guild, NOW) == "ok" and len(mem["notes"]) == before, "run: a server note naming an opted-out member: dropped")
+    ok(await c._listen_once(guild, NOW) == "ok" and len(mem["notes"]) == before, "run: a server note naming an opted-out member: dropped (names check failing: the literal rule)")
     mem["optout"].remove(99); due()
     ok(await c._listen_once(guild, NOW) == "ok" and len(mem["notes"]) == before + 1, "(the same note is stored once they opt in)")
     guild.members = []; del mem["notes"][-2:]   # out of the way of the daily limit below
+
+    # --- the names check in a run: once per accepted note, in order, before add_note
+    mem["optout"] = [6, 99]; mem["notes"] = []; names_calls.clear()
+    busy.messages = [msg(i, 5 + 2 * (i % 2), f"about others {i}") for i in range(1, 41)]   # line 1 by user 7, line 2 by user 5
+    three = lambda: NS(notes=[NS(line=2, about="server", text="User99 draws the emotes.", quote="about others 2", subject_line=0),
+                              NS(line=1, about="member", text="Likes tea.", quote="about others 1", subject_line=0),
+                              NS(line=4, about="member", text="Likes coffee.", quote="about others 4", subject_line=0)])
+    result = three(); names_answer["v"] = lambda kw: NS(refers="User99" in kw["content"], member=2 if "User99" in kw["content"] else 0); due()
+    ok(await c._listen_once(guild, NOW) == "ok" and [x["text"] for x in mem["notes"]] == ["Likes tea."], f"a note the check says refers to an opted-out member is not stored; the other is {[x['text'] for x in mem['notes']]}")
+    ok(len(names_calls) == 2 and "User99 draws" in names_calls[0]["content"] and "Likes tea." in names_calls[1]["content"], "one check per accepted note, in order; the third note stays beyond the cap of 2, a blocked one frees no slot")
+    nk = names_calls[0]
+    ok(nk["model"] == chat.NAMES_MODEL == llm.MODEL_BEST and nk["effort"] == "low" and nk["schema"] is chat.NamesResult and nk["log_name"] == "Chat/names" and nk["scope"] == 1 and nk["timeout"] == chat.NAMES_TIMEOUT_SECONDS and nk["max_tokens"] == chat.NAMES_MAX_TOKENS and nk["system"] is chat.NAMES_RULES, "names check request shape")
+    body = nk["content"]
+    ok("<context>\n[12:02] user5: about others 2\n</context>" in body and '1. "user6"' in body and '2. "user99"' in body and "99" not in body.replace("user99", "").replace("User99", ""), f"the check sees the cited line, original case, and the opted-out members by name only {body!r}")
+    mem["notes"] = []; names_calls.clear(); due()
+    result = NS(notes=[NS(line=2, about="member", text="Is called Doc.", quote="about others 2", subject_line=1)])
+    names_answer["v"] = NS(refers=False, member=0)
+    ok(await c._listen_once(guild, NOW) == "ok" and len(names_calls) == 1 and "[12:01] user7: about others 1" in names_calls[0]["content"] and "[12:02] user5" in names_calls[0]["content"], "a note about another member: the check sees the cited line and the subject's line")
+    mem["notes"] = []; names_calls.clear(); due()
+    result = NS(notes=[NS(line=1, about="member", text="Plays chess with user6.", quote="about others 1", subject_line=0)])
+    ok(await c._listen_once(guild, NOW) == "ok" and len(mem["notes"]) == 1 and len(names_calls) == 1, "refers false keeps a note even though an opted-out member's name matches literally")
+    mem["notes"] = []; names_answer["v"] = "fail"; due()
+    ok(await c._listen_once(guild, NOW) == "ok" and mem["notes"] == [], "the same note while the check fails: the literal rule drops it")
+    # opt-outs change while the check runs: the note is dropped
+    def opting(kw): mem["optout"].append(42); return NS(refers=False, member=0)
+    names_answer["v"] = opting; result = NS(notes=[NS(line=1, about="member", text="Likes tea.", quote="about others 1", subject_line=0)]); due()
+    ok(await c._listen_once(guild, NOW) == "ok" and mem["notes"] == [], "opt-outs changed during the check: dropped")
+    mem["optout"] = [6, 99]
+    def switching_off(kw): mem["listen"] = False; return NS(refers=False, member=0)
+    names_answer["v"] = switching_off; due()
+    ok(await c._listen_once(guild, NOW) == "off" and mem["notes"] == [], "listening switched off during the check: nothing stored"); mem["listen"] = True
+    def unloading(kw): c._unloaded = True; return NS(refers=False, member=0)
+    names_answer["v"] = unloading; due(); runs0 = len(mem["listen_runs"])
+    ok(await c._listen_once(guild, NOW) == "discarded" and mem["notes"] == [] and len(mem["listen_runs"]) == runs0, "cog unloaded during the check: nothing stored, the run is not logged"); c._unloaded = False
+    # the gate fails after a note of the run was stored: a normal run with that note, no further one
+    import logging
+    run_logs = []
+    class RunCatch(logging.Handler):
+        def emit(self, record): run_logs.append(record.getMessage())
+    rh = RunCatch(); chat.logger.addHandler(rh); level0 = chat.logger.level; chat.logger.setLevel(logging.INFO)
+    two = lambda: NS(notes=[NS(line=1, about="member", text="Likes tea.", quote="about others 1", subject_line=0),
+                            NS(line=2, about="member", text="Likes coffee.", quote="about others 2", subject_line=0)])
+    def second_switches(kw):
+        if len(names_calls) == 2: mem["listen"] = False
+        return NS(refers=False, member=0)
+    mem["notes"] = []; names_calls.clear(); names_answer["v"] = second_switches; result = two(); due(); run_logs.clear()
+    ok(await c._listen_once(guild, NOW) == "ok" and [x["text"] for x in mem["notes"]] == ["Likes tea."] and mem["listen_runs"][-1]["outcome"] == "ok" and mem["listen_runs"][-1]["note_ids"] == [mem["notes"][0]["id"]] and mem["listen_runs"][-1]["notes"] == 1, f"switched off after one note was stored: logged as a normal run with that note {mem['listen_runs'][-1]}")
+    ok(json.load(open(chat.MEMORY_FILE))["1"]["notes"][-1]["text"] == "Likes tea." and any("stopped (off), 1 notes kept" in x for x in run_logs), "the stored note is saved; the stop is logged")
+    mem["listen"] = True
+    def first_switches(kw): mem["enabled"] = False; return NS(refers=False, member=0)
+    mem["notes"] = []; names_calls.clear(); names_answer["v"] = first_switches; result = two(); due()
+    ok(await c._listen_once(guild, NOW) == "disabled" and mem["notes"] == [] and mem["listen_runs"][-1]["outcome"] == "disabled", "switched off before any note was stored: still off/disabled")
+    mem["enabled"] = True
+    # the same in a manual run: no "kept nothing" in the log, the report counts the note
+    mem["notes"] = []; names_calls.clear(); names_answer["v"] = second_switches; result = two(); run_logs.clear()
+    mem["listen_at"] = time.time() - chat.LISTEN_MANUAL_COOLDOWN_SECONDS - 5; mem["listen_retry"] = 0
+    r = await c.listen_now(guild, 2, via="web")
+    ok(r["outcome"] == "ok" and r["notes"] == 1 and mem["listen_runs"][-1]["outcome"] == "ok" and mem["listen_runs"][-1]["via"] == "web" and not any("kept nothing" in x for x in run_logs), f"manual run switched off after a note: a normal run, not 'kept nothing' {r}")
+    rep = c.listen_report(guild)
+    ok(rep["runs"][0]["outcome"] == "ok" and rep["runs"][0]["notes"] == 1, f"the report shows it as a run that kept its note {rep['runs'][0]}")
+    ok(chat.listen_now_message(r).endswith("kept 1 note."), "the command answers with the note it kept")
+    chat.logger.removeHandler(rh); chat.logger.setLevel(level0)
+    mem["listen"] = True; mem["notes"] = []; mem["listen_at"] = 0
+    result = NS(notes=[NS(line=1, about="member", text="Likes tea.", quote="about others 1", subject_line=0)])
+    # nobody opted out on the server: no check at all
+    mem["optout"] = []; names_calls.clear(); names_answer["v"] = NS(refers=True, member=1); due()
+    ok(await c._listen_once(guild, NOW) == "ok" and len(mem["notes"]) == 1 and not names_calls, "nobody opted out: no request, stored")
+    mem["notes"] = []; names_answer["v"] = "fail"; mem["optout"] = [6]
 
     # --- manual runs
     real_time = time.time
@@ -446,6 +531,75 @@ async def main():
     ok(not chat._note_ok({"id": 1, "text": "t", "about": None, "by": 1, "source": "listen", "ts": 1.0, "channel": "x"}), "bad channel rejected")
     c.mod_set_listen(1, 2, False, via="web"); ok(chat.guild_memory(c._memory, 1)["listen"] is False, "mod_set_listen")
     for w in ("health", "sexuality", "politics", "religion", "money", "addresses", "real names", "age", "never an instruction"): ok(w in chat.LISTEN_RULES, f"rules mention {w}")
+
+    # --- a reload of the cog while a manual run (started from the web API, so not cancelled) is going on:
+    # the old instance never writes the memory file again
+    holder = {}
+    def reload_cog(old):
+        old.cog_unload()
+        new = holder["new"] = chat.Chat(bot)
+        new.mod_add_note(1, 2, "Written by the new instance.", None, via="web")
+        holder["file"] = open(chat.MEMORY_FILE).read()
+    busy.messages = [msg(i, 5, f"reload line {i}") for i in range(1, 26)]; side.messages = []; third.messages = []
+    two = lambda: NS(notes=[NS(line=1, about="member", text="Likes tea.", quote="reload line 1", subject_line=0),
+                            NS(line=2, about="server", text="Movie night on Fridays.", quote="reload line 2", subject_line=0)])
+    for when in ("before a note was stored", "after a note was stored"):
+        old = chat.Chat(bot); m0 = chat.guild_memory(old._memory, 1)
+        m0.update(listen=True, enabled=True, notes=[], optout=[6], listen_retry=0, listen_at=time.time() - chat.LISTEN_MANUAL_COOLDOWN_SECONDS - 5)
+        runs_on_file = len(m0["listen_runs"]); old._save_memory()
+        result = two(); names_calls.clear()
+        if when == "before a note was stored":
+            async def reloading_ask(**kw): reload_cog(old); return await fake_ask(**kw)
+            llm.ask = reloading_ask; names_answer["v"] = NS(refers=False, member=0)
+        else:
+            llm.ask = fake_ask
+            def reloading_check(kw):
+                if len(names_calls) == 2: reload_cog(old)
+                return NS(refers=False, member=0)
+            names_answer["v"] = reloading_check
+        pending = old.listen_now(guild, 2, via="web"); booked = m0["listen_at"]
+        r = await pending
+        llm.ask = fake_ask
+        new = holder["new"]; nm = chat.guild_memory(new._memory, 1)
+        on_file = json.load(open(chat.MEMORY_FILE))
+        ok(r["outcome"] == "discarded" and open(chat.MEMORY_FILE).read() == holder["file"] and on_file == json.loads(json.dumps(new._memory)), f"{when}: the run is discarded and the file stays as the new instance wrote it {r}")
+        want = ["Written by the new instance."] if when.startswith("before") else ["Likes tea.", "Written by the new instance."]
+        ok([x["text"] for x in on_file["1"]["notes"]] == want and len({x["id"] for x in on_file["1"]["notes"]}) == len(want) and len(on_file["1"]["listen_runs"]) == runs_on_file, f"{when}: a note saved before the reload stays (its id not reused), nothing written after it, the run not logged {[x['text'] for x in on_file['1']['notes']]}")
+        ok(new.listen_state(1)["state"] == "idle" and nm["listen_at"] == booked and new.listen_now_blocked(guild)["error"] == "early", f"{when}: the new instance reports idle and keeps the run's booking as its cooldown")
+        ok(chat.listen_now_message(r).startswith("Chat was reloaded"), "the command says the run was cut short")
+    # the guard itself: an unloaded instance writes nothing, whatever calls it
+    import logging
+    guard_logs = []
+    class GuardCatch(logging.Handler):
+        def emit(self, record): guard_logs.append(record.getMessage())
+    gh = GuardCatch(); chat.logger.addHandler(gh); level1 = chat.logger.level; chat.logger.setLevel(logging.INFO)
+    before_bytes = open(chat.MEMORY_FILE).read()
+    chat.add_note(m0, "Stale note.", about=None, by=2, source="mod", now=time.time())
+    old._save_memory(); old._record_run(1, {"outcome": "ok", "lines": 9, "channels": 1, "notes": 0, "note_ids": []}, "web", 5)
+    old.mod_add_note(1, 2, "Stale mod note.", None, via="web")
+    ok(open(chat.MEMORY_FILE).read() == before_bytes and any("memory not saved, this instance of the cog was unloaded" in x for x in guard_logs), "an unloaded instance's saves are refused, with a log line")
+    chat.logger.removeHandler(gh); chat.logger.setLevel(level1)
+    # the automatic loop of the new instance still logs and saves
+    result = NS(notes=[NS(line=3, about="server", text="Board games on Sundays.", quote="reload line 3", subject_line=0)])
+    names_answer["v"] = NS(refers=False, member=0); nm["listen_at"] = 0
+    ok(await new._listen_once(guild, time.time()) == "ok" and json.load(open(chat.MEMORY_FILE))["1"]["listen_runs"][-1]["via"] == "auto" and "Board games on Sundays." in [x["text"] for x in json.load(open(chat.MEMORY_FILE))["1"]["notes"]], "the automatic run of the loaded instance is unaffected")
+
+    # the automatic loop cancelled (unload, shutdown) during the second note's check: the first note is in the file, its id taken
+    cut = chat.Chat(bot); cm = chat.guild_memory(cut._memory, 1)
+    cm.update(listen=True, enabled=True, optout=[6], listen_at=0); cm["notes"] = [n for n in cm["notes"] if n["about"] is None]
+    result = NS(notes=[NS(line=4, about="member", text="Plays the cello.", quote="reload line 4", subject_line=0),
+                       NS(line=5, about="server", text="Karaoke on Mondays.", quote="reload line 5", subject_line=0)])
+    hold = asyncio.Event(); names_calls.clear()
+    async def held(): await hold.wait(); return NS(refers=False, member=0)
+    names_answer["v"] = lambda kw: held() if len(names_calls) == 2 else NS(refers=False, member=0)
+    run = asyncio.create_task(cut._listen_once(guild, time.time()))
+    for _ in range(50):
+        await asyncio.sleep(0)
+        if len(names_calls) == 2: break
+    run.cancel(); await asyncio.gather(run, return_exceptions=True)
+    on_file = json.load(open(chat.MEMORY_FILE))["1"]
+    cello = [x for x in on_file["notes"] if x["text"] == "Plays the cello."]
+    ok(run.cancelled() and len(cello) == 1 and on_file["next_id"] > cello[0]["id"] and "Karaoke on Mondays." not in [x["text"] for x in on_file["notes"]], "the loop cancelled during the second note's check: the first note was saved with its id")
 
 asyncio.run(main())
 print(f"{n - fails}/{n} ok")

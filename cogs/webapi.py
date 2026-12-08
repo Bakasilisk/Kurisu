@@ -188,6 +188,7 @@ class WebAPI(commands.Cog):
         r.add_patch("/api/guilds/{gid}/memory/notes/{nid}", self._handle_note_edit)
         r.add_delete("/api/guilds/{gid}/memory/notes/{nid}", self._handle_note_delete)
         r.add_put("/api/guilds/{gid}/memory/channels/{cid}", self._handle_listen_channel_set)
+        r.add_put("/api/guilds/{gid}/memory/optout/{uid}/names", self._handle_optout_names_set)
         r.add_post("/api/guilds/{gid}/memory/listen", self._handle_listen_start)
         r.add_get("/api/guilds/{gid}/memory/listen", self._handle_listen_status)
         r.add_get("/api/guilds/{gid}/memory/listen/report", self._handle_listen_report)
@@ -1295,7 +1296,9 @@ class WebAPI(commands.Cog):
     # The listening run (POST memory/listen) goes through Chat.listen_now,
     # which `/memory listen now` uses too. Tidying up (GET/POST memory/tidy,
     # POST memory/tidy/{key}) goes through Chat.tidy_state, tidy_review,
-    # tidy_apply and tidy_dismiss, which log ids and counts only.
+    # tidy_apply and tidy_dismiss, which log ids and counts only. The names
+    # of opted-out members (`optout` in GET memory, PUT memory/optout/{uid}/
+    # names) go through Chat.optout_state and mod_set_optout_names.
 
     async def _handle_memory(self, request: web.Request):
         guild, _, err = await self._manager_or_error(request)
@@ -1327,7 +1330,49 @@ class WebAPI(commands.Cog):
         memory_reach = getattr(cog, "memory_reach", None)
         if memory_reach is not None:
             payload["reach"] = memory_reach(guild.id)
+        # Likewise for the members who opted out and their names.
+        optout_state = getattr(cog, "optout_state", None)
+        if optout_state is not None:
+            payload["optout"] = [self._optout_json(e) for e in optout_state(guild)]
         return web.json_response(payload)
+
+    @staticmethod
+    def _optout_json(entry: dict) -> dict:
+        # The id as a string: snowflakes exceed 2^53.
+        return {
+            "id": str(entry["id"]),
+            "name": entry["name"],
+            "present": entry["present"],
+            "shown": list(entry["shown"]),
+            "self": list(entry["self"]),
+            "mod": list(entry["mod"]),
+            "seen": list(entry["seen"]),
+        }
+
+    async def _handle_optout_names_set(self, request: web.Request):
+        """Replace the names mods keep for a member who opted out; Kurisu
+        checks every note against them. Names are never logged."""
+        body, err = await self._json_body(request)
+        if err:
+            return err
+        guild, uid, err = await self._manager_or_error(request, body)
+        if err:
+            return err
+        cog, err = self._chat_cog()
+        if err:
+            return err
+        if getattr(cog, "mod_set_optout_names", None) is None:
+            # A Chat cog loaded before opt-out names existed.
+            return web.json_response({"error": "chat unavailable"}, status=503)
+        member_id = self._int_or_none(request.match_info["uid"])
+        if member_id is None or member_id <= 0:
+            return web.json_response({"error": "invalid user id"}, status=400)
+        entry, why = cog.mod_set_optout_names(guild, uid, member_id, body.get("names"), via="web")
+        if entry is None:
+            if why == "unknown":
+                return web.json_response({"error": "unknown member"}, status=404)
+            return web.json_response({"error": "invalid names"}, status=400)
+        return web.json_response(self._optout_json(entry))
 
     @staticmethod
     def _listen_channel_json(entry: dict) -> dict:

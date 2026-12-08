@@ -516,10 +516,33 @@ member's message), can delete it there and can correct it by telling her; it cou
 daily limit of the member who said it. When a message mentions a member, their notes come along
 with it, as when a member joins the conversation, so she doesn't note again what is already
 there; she can't replace those notes from someone else's message. No note at all, whether filed
-under the server, the writer or another member, may name a member who opted out: the code drops
-any note whose text contains an opted-out member's name as a whole word (names shorter than 3
-characters aside). A note filed under the server can still talk about someone by a nickname,
-or be nonsense a member talked her into. She may also correct herself: when a member contradicts a note about them ("my favourite is
+under the server, the writer or another member, may name a member who opted out. While anyone on
+the server has opted out, every note that would be stored first goes through a check:
+`claude-fable-5-2` at low effort gets the note, the message it was taken from (with the writer's
+display name) and the conversation around it, and a numbered list of the opted-out members still
+on the server (the note's own subject aside) with all their names, and decides whether the note
+names or plainly refers to one of them, by a name, a short form, a nickname derived from one or
+what the messages show; an ordinary word that only equals a name doesn't count (a member called
+"Tea" doesn't block "likes tea"), and when unsure it blocks. For a note she wrote while answering,
+"the conversation around it" is what that request already sent: the earlier messages and answers
+of the conversation and, on its first question, the recent channel messages she was shown, the
+newest of it up to about 4000 characters in all; for an overheard note it is the line it cites (and the
+subject's line). Its answer decides, also against a literal match on a name it was shown; a name
+that matches literally but only appeared while the check ran (added, changed, or a member back on
+the server) drops the note. If the check can't be asked (no API key, an error, a timeout, an
+unusable answer), the code drops any note that contains one of those names, as they were or are
+now, as a whole word (names shorter than 3 characters aside). The notes she writes while answering
+in one server are checked and stored one after another, in the order she wrote them, so an older
+statement can't overwrite a newer correction; a new question there waits for them before she
+reads her notes (at most 35 seconds, then she answers without the pending one). "All their
+names" are a member's current display name, account name and global name, the names they gave
+with `/mynotes names`, the names a mod added in kurisu-web, and earlier display, account and
+global names the bot saw them change while opted out (the last 10). For a while after a restart,
+until Discord has sent the full member list, every opted-out member counts as present with their
+stored names, and a note is held back if one of them has no name known at all. Each check is one
+small request per note, shows up as `Chat/names` in the usage statistics, and sends those names
+to the Anthropic API. A note filed under the server can still talk about someone in a way the
+check misses, or be nonsense a member talked her into. She may also correct herself: when a member contradicts a note about them ("my favourite is
 Ina, not Kronii"), she replaces that note instead of adding a second one. The code allows this
 for any note about the member she is answering, a mod's note included (a mod's note counts like
 hers; mods delete or adjust what they disagree with), and never for a server note or a note
@@ -558,7 +581,7 @@ or, when it is about someone else, under the author of another line she points t
 stretch (who must still be on the server and not opted out; an opted-out member's lines are never
 in it anyway, and nothing is kept when another writer in the stretch or any other member of the
 server has the same name, since she points to a line by whom she thinks is meant), and only if
-it quotes the cited message; no overheard note may name an opted-out member either; what the note then says is the model's wording, so a member
+it quotes the cited message; no overheard note may name an opted-out member either (the same check as above, for each of the up to 2 notes, which sees the cited line and, for a note about someone else, that person's line; a blocked note frees no place for a third); what the note then says is the model's wording, so a member
 could still try to talk her into noting nonsense about whoever wrote a nearby line — the same
 caveat as above, and a reason for mods to look at overheard notes now and then. An automatic run
 whose request fails on a timeout, an API error or a rate limit is tried once more 30 minutes later,
@@ -629,9 +652,10 @@ Every member can look at and delete what she has noted about them:
 |---|---|
 | `mynotes` | The notes about you on this server, each marked when it was overheard, came from another member's message or was adjusted by a mod. Slash only, so only you see them |
 | `mynotes forget <number\|all>` | Delete one of the notes about you, or all of them |
-| `mynotes optout` / `mynotes optin` | She skips your messages when she listens in public channels and notes nothing others say about you (no note that names you is kept) / undo that. Notes she already has stay until you delete them, and she still takes notes when you talk to her |
+| `mynotes optout` / `mynotes optin` | She skips your messages when she listens in public channels and notes nothing others say about you (no note that names you is kept) / undo that. Notes she already has stay until you delete them, and she still takes notes when you talk to her. Opting in deletes the names kept for your opt-out |
+| `mynotes names [names]` | While you are opted out: other names no note may call you by (nicknames, short forms), comma separated, up to 10, each 3 to 32 characters, no mentions or ids (15 digits or more in a row); replaces your list, `none` clears it, without an argument it shows the list. These names are sent to Claude (the Anthropic API) to check notes against, and the server's moderators can see them (in kurisu-web, with the names a mod added and earlier names the bot saw on you). Slash only, so only you see the answer |
 
-`/mynotes` also says whether she listens on this server and how to opt out of that and of notes from what others say about you.
+`/mynotes` also says whether she listens on this server and how to opt out of that and of notes from what others say about you; to an opted-out member it points to `/mynotes names`.
 
 `/summary` and `/catchup` read the notes too, when chat and its memory are on: the notes about
 the server and about the members who wrote in the summarised stretch go along, only so that
@@ -680,7 +704,9 @@ Can be disabled per server with `.feature disable chat`. Note: a search sends he
 Anthropic's web search, and using chat at all sends the question, the attached image, the asker's
 display name, the conversation so far, the recent channel messages described above (with
 their authors' display names) and her notes about the server and the members taking part to the
-Anthropic API.
+Anthropic API. While someone on the server has opted out, a note she is about to keep goes there
+too, with the message it came from, the part of the conversation that request already held, and
+all names of the opted-out members (see Memory).
 
 ### Reminders
 
@@ -857,9 +883,10 @@ frontend on the same host calls it over localhost.
 | `POST /api/guilds/{id}/export` | Start an export job for this guild (mod-only, live-checked) |
 | `GET /api/guilds/{id}/export` | Current/last export job status for this guild |
 | `GET /api/guilds/{id}/export/download` | Download the finished export's CSV |
-| `GET` / `PUT /api/guilds/{id}/memory` | Kurisu's notes, the memory and listening switches and the channels she may listen in / flip a switch — manager-tier |
+| `GET` / `PUT /api/guilds/{id}/memory` | Kurisu's notes, the memory and listening switches, the channels she may listen in and the members who opted out with their names / flip a switch — manager-tier |
 | `POST` / `DELETE /api/guilds/{id}/memory/notes`, `PATCH` / `DELETE .../notes/{nid}` | Add a note, delete a member's or all notes, edit or delete one — manager-tier |
 | `PUT /api/guilds/{id}/memory/channels/{cid}` | Exclude a channel from listening, or include it again — manager-tier |
+| `PUT /api/guilds/{id}/memory/optout/{uid}/names` | Replace the names mods keep for a member who opted out (no note may name them; `GET .../memory` lists every opted-out member with all their names as `optout`), manager-tier |
 | `POST` / `GET /api/guilds/{id}/memory/listen` | Start a listening run now / whether one is running and how the last one went — manager-tier |
 | `GET /api/guilds/{id}/memory/listen/report` | Listening runs, notes kept and estimated cost over the last `days` (1–30) — manager-tier |
 | `GET` / `POST /api/guilds/{id}/memory/tidy`, `POST .../memory/tidy/{key}` | Suggestions for tidying up the notes and how the last review went / start a review / apply or dismiss one suggestion, manager-tier |
@@ -897,7 +924,7 @@ manual setup needed:
 | `cerberus.json` | Cerberus config, including active lockdown state |
 | `palantir.json`, `palantir_messages.json` | Palantir config, message cache |
 | `management.json` | Unloaded extensions, per-guild feature toggles |
-| `chat_memory.json` | Kurisu's chat notes about each server and its members (with when a mod last edited one, `edited`, and which mod last entered, edited or approved its text and when, `mod`, kept when she replaces it), the memory and listening settings (excluded channels, opt-outs), a log of her listening runs (numbers only, the last 200 per server), whether a failed automatic run is being retried (`listen_retry`), the last review of her notes with its suggestions (`tidy`) and the suggestions a mod dismissed (`tidy_dismissed`, the last 200) |
+| `chat_memory.json` | Kurisu's chat notes about each server and its members (with when a mod last edited one, `edited`, and which mod last entered, edited or approved its text and when, `mod`, kept when she replaces it), the memory and listening settings (excluded channels, opt-outs, and per opted-out member the names they gave, the names a mod added and earlier names the bot saw on them, `optout_names`), a log of her listening runs (numbers only, the last 200 per server), whether a failed automatic run is being retried (`listen_retry`), the last review of her notes with its suggestions (`tidy`) and the suggestions a mod dismissed (`tidy_dismissed`, the last 200) |
 | `llm_usage.json` | Rate-limit state of the Claude-backed features (summary, explain, reminders, wrapped, catchup, chat) |
 | `llm_stats.json` | Daily token totals of the Claude-backed features per server, feature and model, kept 400 days; numbers only, shown as estimated cost in the web dashboard |
 | `reminders.json` | Pending reminders |
