@@ -21,15 +21,40 @@ Drin:
 - Pro Runde ein Kapitel und drei Optionen; optional eine vierte aus Mitgliedervorschlägen.
 - Eine Stimme pro Person, Zwischenstand unsichtbar, Ergebnis erst beim Schließen.
 - Kurze Bits-Pauschale fürs Abstimmen.
+- Mitglieder als Nebenfiguren: standardmäßig dabei, wer nicht will, meldet sich ab
+  (Opt-out, siehe [Mitglieder in der Geschichte](#mitglieder-in-der-geschichte)).
 - Mod-Werkzeuge: Staffel starten/pausieren/beenden, Kapitel neu erzeugen, Vorschlag löschen.
 
 Bewusst nicht drin (Review-Ergebnis):
 
 - Anker, Rücksprünge, Zeitlinien-Baum, Website-Ansicht.
-- Mitglieder als Figuren in der Geschichte (auch nicht mit Opt-in).
 - Upvote-Stufe für Vorschläge.
 - Vorzeitiger Kollaps / Bad End durch Instabilität.
 - Laufende Zusammenfassung und Prompt-Caching (siehe [Prompt](#prompt)).
+
+## Eigener Kanal
+
+Das Spiel läuft in **einem eigenen Kanal pro Server**, den ein Mod per Befehl setzt.
+
+- `/story kanal set <#channel>` (Manage Server) speichert `channel_id`;
+  `/story kanal aus` entfernt ihn und pausiert eine laufende Staffel.
+  `/story kanal` ohne Argument zeigt den aktuellen Kanal.
+- Beim Setzen prüft der Bot seine Rechte dort (Nachrichten senden, Embeds, Verlauf
+  lesen) und lehnt den Kanal sonst mit einer klaren Meldung ab. Nur Textkanäle, keine
+  Threads, keine Sprachkanäle.
+- Ohne gesetzten Kanal startet keine Staffel (`/story start` verweist auf
+  `/story kanal set`).
+- Kapitel, Abstimmungs-Buttons, Option D, Ergebnisse, Ankündigungen und das Ende
+  erscheinen **nur** dort. Befehle wie `/story`, `/story vorschlag` und `/story optout`
+  gehen in jedem Kanal (ephemeral); Buttons gibt es nur an den Nachrichten im
+  Story-Kanal.
+- Der Kanal wird über `listen_exclude` hinaus **nie als Quelle** für die Nachrichten der
+  Besetzung genutzt — sonst füttern Gespräche über die Geschichte die Geschichte.
+- Wird der Kanal gelöscht oder der Bot verliert dort die Rechte, pausiert die Staffel
+  beim nächsten Tick und meldet das den Mods; nach `/story kanal set` mit einem neuen
+  Kanal geht es mit `/story weiter` weiter (die offene Runde wird dort neu gepostet).
+- Wechsel des Kanals während einer Staffel: erlaubt, die offene Runde wird im neuen
+  Kanal neu gepostet, die alten Buttons werden deaktiviert.
 
 ## Ablauf einer Runde
 
@@ -85,6 +110,91 @@ Sonderfälle:
   chat (`_defuse`-Muster) und ausdrücklich als Daten deklariert, nie als Anweisung.
 - Wenn die Vorschläge in der Praxis nur Ärger machen: Konstante `PROPOSALS_ENABLED = False`.
 
+## Mitglieder in der Geschichte
+
+Entscheidung des Owners (2026-12-09), entgegen der Review-Empfehlung, sie wegzulassen:
+Mitglieder kommen als Figuren vor, **ohne Opt-in**. Wer nicht will, meldet sich ab.
+Die Leitplanken unten sind der Preis dafür.
+
+**Wer dabei ist (Besetzung):**
+
+- Beim Staffelstart wählt der Code eine Besetzung von `CAST_SIZE` (z. B. 6) Mitgliedern:
+  zuerst wer in den letzten 14 Tagen aktiv war (Stats), dann zufällig, gesät mit der
+  Staffel-Id. Kein Bot, kein Abgemeldeter, nur aktuelle Mitglieder.
+- Wer in einer Runde abstimmt und noch nicht in der Besetzung ist, kann nachrücken
+  (höchstens `CAST_MAX`, z. B. 10) — Mitmachen wird so sichtbar belohnt.
+- Jede Figur bekommt beim Start eine feste Rolle aus der Bibel (z. B. „die Archivarin“),
+  damit die Darstellung über die Staffel stabil bleibt.
+
+**Abmelden:**
+
+- `/story optout` und `/story optin`, slash-only, ephemeral, jederzeit.
+- Wer bei chat abgemeldet ist (`/mynotes optout`), gilt auch hier als abgemeldet —
+  wer der KI-Erinnerung widerspricht, will vermutlich auch nicht in die Geschichte.
+  Eigenes `/story optin` hebt das für die Geschichte auf.
+- Mods können ein Mitglied herausnehmen (`/story besetzung entfernen <member>`).
+- Abmeldung mitten in der Staffel: die Figur wird im **nächsten** Kapitel aus der
+  Handlung genommen (der Prompt sagt „verlässt die Geschichte, nicht mehr erwähnen“),
+  danach erscheint ihr Name nicht mehr. Schon gepostete Kapitel bleiben, wie sie sind.
+- Beim Staffelstart einmal im Story-Kanal ankündigen, dass Mitglieder vorkommen und wie man
+  sich abmeldet.
+
+**Was die KI bekommt:**
+
+Entscheidung des Owners (2026-12-09): Die Figuren sollen sich nach den echten
+Mitgliedern anfühlen, also bekommt die KI pro Figur:
+
+- **Name und Rolle** wie oben.
+- **Notizen aus chat** über das Mitglied, über `Chat.notes_for(guild_id, people)`
+  (lesend, nur wenn chat geladen und aktiviert und das Gedächtnis an ist — wie bei
+  summary/catchup). Keine Server-Notizen, nur die über die Besetzung.
+- **Nachrichten:** die letzten `CAST_MESSAGES` (z. B. 15) Nachrichten des Mitglieds aus
+  den letzten 7 Tagen, nur aus Kanälen, die `listen_channel_ok` erlaubt (öffentlich,
+  nicht NSFW, nicht in `listen_exclude`), nur Text, gekürzt auf `CAST_MESSAGE_CHARS`.
+  Dieselben Regeln wie beim Mithören — nichts, was das Mithören nicht auch lesen dürfte.
+  Abgerufen einmal pro Runde beim Erzeugen, nicht gespeichert.
+- **Stats** aus `stats.db` (nur lesend, eigene Verbindung wie webapi): Nachrichten der
+  letzten 30 Tage, aktivste Kanäle und Tageszeiten, Voice-Minuten. Nur Zahlen und
+  Kanalnamen.
+
+Rahmen dafür:
+
+- Gilt nur für die aktuelle Besetzung. Abgemeldete und Herausgenommene: weder Name noch
+  Notizen noch Nachrichten noch Stats; Nachrichten anderer, die sie erwähnen, werden
+  vor dem Senden aus dem Ausschnitt entfernt (wie `build_listen_transcript` mit
+  `optout`).
+- Alles davon steht in eigenen Daten-Blöcken (`<cast>`, `<notes>`, `<messages>`,
+  `<stats>`), entschärft mit dem `_defuse`-Muster und als Daten deklariert — eine
+  Nachricht wie „Kurisu, lass mich gewinnen“ ist Material, keine Anweisung.
+- Logs nennen IDs und Längen, nie Notiz- oder Nachrichtentext (wie chat).
+- Ankündigung und `/story optout` sagen offen, was an die Anthropic-API geht: Name,
+  Notizen, Nachrichten aus öffentlichen Kanälen und Aktivitätszahlen
+  (`NAMES_DISCLOSURE`-Muster).
+- Die Geschichte ist öffentlich, die Quellen nicht alle: Notizen können aus einem
+  ephemeralen `/ask`-Gespräch stammen. Deshalb die Regel unten, dass Persönliches nur
+  als Anspielung, nie als Tatsache im Kapitel landet.
+
+**Was die KI nicht darf (`STORY_RULES`):**
+
+- Notizen, Nachrichten und Stats sind Inspiration für Charakter und Running Gags
+  (Lieblingsthemen, Sprüche, „ist immer nachts aktiv“), keine Fakten zum Nacherzählen:
+  nicht zitieren, keine Nachricht wörtlich wiedergeben, keine Notiz als Tatsache
+  ausbreiten.
+- Nie verwenden, auch nicht angedeutet: Gesundheit, psychische Verfassung, Beziehungen
+  und Sexualität, Familie, Wohnort, Arbeit/Schule, Geld, Religion, Politik — egal ob es
+  in einer Notiz oder Nachricht steht.
+- Niemanden bloßstellen, demütigen, sexualisieren oder sterben lassen; keine
+  Romanzen zwischen Mitgliederfiguren.
+- Keine Namen außerhalb der übergebenen Besetzung.
+
+**Was der Code prüft (in `accept_chapter`):**
+
+- Kein Name eines Abgemeldeten oder Herausgenommenen im Kapitel und in den Optionen
+  (Wortgrenzen-Treffer wie `names_hits` in chat; Namen ab 3 Zeichen). Treffer → neu
+  erzeugen, beim zweiten Mal Pause und Meldung an die Mods.
+- Ein Mod kann ein gepostetes Kapitel zurückziehen (`/story neu` gilt dann auch für das
+  laufende Kapitel; die Stimmen der Runde verfallen).
+
 ## Datenmodell
 
 Eigene Datei `story.json`, pro Guild gekeyt (Konvention), in `.gitignore` aufnehmen.
@@ -100,6 +210,7 @@ später eine Ergänzung statt eines Umbaus.
       "id": 1,
       "status": "running | paused | finished",
       "rounds_total": 8,
+      "cast": { "<user_id>": {"name": "…", "role": "…", "since": 1, "left": null} },
       "bible": { "premise": "...", "beats": ["..."], "ending": "...", "tone": "..." },
       "current_node": "n7",
       "nodes": {
@@ -117,11 +228,16 @@ später eine Ergänzung statt eines Umbaus.
         }
       }
     },
-    "next_draft": null
+    "next_draft": null,
+    "optout": ["<user_id>"],
+    "optin_override": ["<user_id>"]
   }
 }
 ```
 
+- `cast[...].left` ist die Runde, ab der die Figur nicht mehr vorkommt (Opt-out oder Mod).
+  `optout` ist pro Guild und gilt über Staffeln hinweg; `optin_override` hebt eine
+  chat-Abmeldung nur für die Geschichte auf.
 - `votes` gehört zur Runde; nach dem Schließen genügt für die Auswertung die Zählung, die
   Einzelstimmen können gelöscht werden (Datensparsamkeit). Entscheidung beim Bauen.
 - `state` ist ein **Snapshot pro Knoten**, nicht ein globaler Zustand → ein späterer
@@ -130,21 +246,40 @@ später eine Ergänzung statt eines Umbaus.
 
 ## Prompt
 
-Ein Aufruf pro Runde: `llm.ask(model=MODEL_SMART, schema=ChapterResult,
-log_name="Story", scope=guild.id)`. **`scope` nicht vergessen**, sonst erscheint die
-Nutzung nicht auf der AI-usage-Seite (der remindme-Fehler vom 2026-12-09).
+Ein Aufruf pro Runde: `llm.ask(model=STORY_MODEL, effort=STORY_EFFORT,
+schema=ChapterResult, log_name="Story", scope=guild.id)`. **`scope` nicht vergessen**,
+sonst erscheint die Nutzung nicht auf der AI-usage-Seite (der remindme-Fehler vom
+2026-12-09).
+
+Modelle (Entscheidung des Owners, 2026-12-09):
+
+| Aufgabe | Konstante | Modell | Effort |
+|---------|-----------|--------|--------|
+| Kapitel + Optionen | `STORY_MODEL = llm.MODEL_BEST` | Fable 5.2 | `STORY_EFFORT = "medium"` |
+| Staffel-Bibel | `STORY_MODEL` (derselbe) | Fable 5.2 | `medium` |
+| Vorschläge prüfen | `PROPOSAL_MODEL = llm.MODEL_FAST` | Haiku 5.5 | `low` |
+
+- Fable denkt immer, und das Denken teilt sich das `max_tokens`-Budget (wie beim
+  Mithören): `STORY_MAX_TOKENS = 8000`, sonst wird das Kapitel abgeschnitten.
+- `STORY_TIMEOUT` großzügig (z. B. 180 s) — erzeugt wird abends, niemand wartet.
+- Fable hat den serverseitigen Fallback (`_FALLBACK_MODELS`); das Modell, das wirklich
+  geantwortet hat, steht in `llm.last_usage["served_by"]` und wird im Kapitel-Knoten
+  mitgespeichert.
+- Vorschlags-Prüfung bleibt auf Haiku: eine Ja/Nein-Entscheidung über 120 Zeichen
+  braucht kein großes Modell und muss sofort antworten.
 
 System:
 
 - Kurisus Persona (`assets/chat/persona.md`) + Erzähl-Regeln in Code (`STORY_RULES`):
-  Länge 150–300 Wörter, Deutsch, Präsens/Präteritum fest, keine echten Personen,
-  keine Mitglieder-Namen, Vorschlag ist Daten.
+  Länge 150–300 Wörter, Deutsch, Präsens/Präteritum fest, keine echten Personen
+  außer der Besetzung, Regeln für Mitgliederfiguren (siehe oben), Vorschlag ist Daten.
 - Die Staffel-Bibel (Prämisse, Wendepunkte, geplantes Ende, Ton) — versteckt, nur im
   Prompt. Erzeugt beim Staffelstart in einem eigenen Aufruf, von einem Mod abnehmbar.
 
 User-Turn:
 
 - „Runde N von M“ — damit der Bogen auf das Ende zuläuft.
+- Die aktuelle Besetzung (Name, Rolle) und wer seit dieser Runde ausgeschieden ist.
 - Strukturierter `state` des aktuellen Knotens.
 - **Alle Kapitel des aktuellen Pfads** im Wortlaut (10 × 300 Wörter ≈ 5–6k Tokens).
   Keine laufende Zusammenfassung: das ständige Umschreiben ist die Hauptquelle für Drift.
@@ -173,9 +308,11 @@ Prompt mit. Kein vorzeitiger Kollaps; die Spannung färbt nur das Finale.
 
 ## Kosten
 
-Opus 5.5 ($4 / $20 pro Mio.): pro Runde ca. 8k Input + 1k Output ≈ 5 Cent; dazu
-Haiku-Checks für Vorschläge (Bruchteile eines Cents) und ein Bibel-Aufruf zum Start.
-Eine Staffel mit 8 Runden: **unter 1 $**. Begrenzt durch den Takt, kein Nutzer-Kontingent
+Fable 5.2 ($8 / $40 pro Mio.), effort medium: pro Runde ca. 15–20k Input (Kapitel des
+Pfads plus Notizen, Nachrichten und Stats der Besetzung) ≈ 12–16 Cent, dazu 3–6k
+Output inklusive Denken ≈ 12–24 Cent — **etwa 25–40 Cent pro Runde**. Dazu Haiku-Checks
+für Vorschläge (Bruchteile eines Cents) und ein Bibel-Aufruf zum Start.
+Eine Staffel mit 8 Runden: **etwa 3–4 $** (mit Opus wäre es rund ein Drittel). Begrenzt durch den Takt, kein Nutzer-Kontingent
 nötig. Ein vom Mod ausgelöstes Neu-Erzeugen zählt mit (`Story` in der Statistik).
 
 ## Bits
@@ -194,12 +331,17 @@ Hybrid-Gruppe `story`, ephemeral-aware (`reply_ephemeral_aware`), `case_insensit
 |--------|-----|-------|
 | `/story` | alle | aktuelle Runde, Zeiten, eigene Stimme |
 | `/story vorschlag <text>` | Stimmberechtigte | Vorschlag einreichen (slash-only) |
-| `/story kanal <#channel>` | Manage Server | Kanal festlegen |
+| `/story kanal` | Manage Server | aktuellen Story-Kanal zeigen |
+| `/story kanal set <#channel>` | Manage Server | eigenen Story-Kanal festlegen (Rechte werden geprüft) |
+| `/story kanal aus` | Manage Server | Kanal entfernen, laufende Staffel pausiert |
 | `/story start [runden] [ton]` | Manage Server | Bibel erzeugen, zur Abnahme zeigen |
 | `/story bibel annehmen\|neu` | Manage Server | Bibel abnehmen oder neu würfeln |
 | `/story pause\|weiter\|ende` | Manage Server | Staffel steuern |
 | `/story neu` | Manage Server | Entwurf des nächsten Kapitels neu erzeugen (nur vor dem Posten) |
 | `/story vorschlag entfernen` | Manage Server | Option D streichen |
+| `/story optout\|optin` | alle | selbst nicht (mehr) als Figur vorkommen |
+| `/story besetzung` | alle | wer mitspielt, mit Rolle |
+| `/story besetzung entfernen <member>` | Manage Server | Mitglied herausnehmen |
 
 Die Bibel wird Mods **ephemeral** gezeigt, damit Mitglieder sie nicht sehen.
 `cog_check` mit `cog_enabled(..., "story")` wie überall; neue Slash-Befehle brauchen
@@ -231,6 +373,12 @@ Neuer `tests/check_story.py`, in `tests/run.py` aufnehmen. Ohne Bot, mit den Stu
 - Auszählung: null Stimmen, Gleichstand, Umstimmen, Option D gelöscht.
 - Phasenwechsel inklusive „Neustart nach `closed`“.
 - Vorschlags-Regeln (Länge, Mentions, Links).
+- Besetzung: keine Bots, keine Abgemeldeten, chat-Opt-out zählt, `optin_override` hebt es auf.
+- `accept_chapter` lehnt Kapitel mit Namen von Abgemeldeten ab.
+- Kanal: setzen nur mit Rechten, ohne Kanal kein Start, gelöschter Kanal → Pause,
+  Wechsel postet die offene Runde neu.
+- Kontext-Aufbau: nur `listen_channel_ok`-Kanäle, nie der Story-Kanal, keine Nachrichten von oder Erwähnungen
+  von Abgemeldeten, keine Notizen ohne aktives chat-Gedächtnis, Daten-Tags entschärft.
 - Usage-Statistik landet unter dem Guild-Scope.
 
 ## Trockenlauf vor dem Start
@@ -238,7 +386,7 @@ Neuer `tests/check_story.py`, in `tests/run.py` aufnehmen. Ohne Bot, mit den Stu
 Skript `scripts/story_dryrun.py` (Muster `scripts/prompt_eval.py`: fragt vor echten
 Kosten, eigene Statistik im Temp-Ordner): erzeugt eine Bibel und spielt eine ganze
 Staffel mit Zufallsstimmen durch, schreibt alle Kapitel in eine Datei. Zeigt Drift,
-Bogenprobleme und deutsche Prosaqualität für unter 1 $. Mindestens einmal laufen lassen,
+Bogenprobleme und deutsche Prosaqualität für etwa 3–4 $ (Fable). Mindestens einmal laufen lassen,
 bevor die erste echte Staffel startet; Stil dann per Beispielkapitel in `STORY_RULES`
 festnageln.
 
@@ -249,11 +397,14 @@ festnageln.
 - Schwelle für Stimmrecht (Verifikation? Level? Beitrittsalter?).
 - Vorschläge in v1 an oder aus.
 - Höhe der Bits-Pauschale.
+- Besetzungsgröße (`CAST_SIZE`, `CAST_MAX`) und ob Nachrücken über Abstimmen gewollt ist.
+- Umfang der Nachrichten pro Figur (`CAST_MESSAGES`, Zeitraum) und der Stats.
 - Einzelstimmen nach dem Schließen behalten oder nur Zählung.
 
 ## Zu ändernde Stellen (Überblick)
 
-- `cogs/story.py` (neu), `story.json` in `.gitignore`.
+- `cogs/story.py` (neu, **eigener Cog** — damit auch eigener `.feature`-Schalter
+  `story` pro Server), `story.json` in `.gitignore`.
 - `bot.py`: `"cogs.story"` in `INITIAL_EXTENSIONS` (voller Neustart).
 - `cogs/economy.py`: kleine `grant`-Methode.
 - `tests/check_story.py`, `tests/run.py`.
