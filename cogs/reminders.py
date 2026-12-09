@@ -282,6 +282,7 @@ class Reminders(commands.Cog):
                     schema=NLInterpretation,
                     timeout=NL_TIMEOUT_SECONDS,
                     log_name="Reminders",
+                    scope=ctx.guild.id if ctx.guild else None,
                 )
         except llm.LLMUnavailable:
             _nl_quota.refund(NL_QUOTA_SCOPE, entry)
