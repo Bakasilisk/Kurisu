@@ -1,7 +1,8 @@
 # Story-Spiel — Design (erste Version)
 
 Stand: 2026-12-09. Entwurf, noch kein Code. Konzept mit Opus erarbeitet, von Fable
-reviewt; dieses Dokument ist die reduzierte erste Version nach dem Review.
+reviewt; dieses Dokument ist die reduzierte erste Version nach dem Review. Die offenen
+Entscheidungen sind entschieden (siehe [Entscheidungen](#entscheidungen-2026-12-09)).
 
 ## Ziel
 
@@ -17,10 +18,10 @@ Zeitreise-Überbau (siehe [Später](#später)).
 Drin:
 
 - Nur Discord. Keine Website-Seiten, kein Abstimmen im Browser.
-- Eine Staffel = 7–10 Runden, eine Runde pro Tag, feste Uhrzeiten (Europe/Berlin).
+- Eine Staffel = 8 Runden (`ROUNDS_DEFAULT`), eine Runde pro Tag, feste Uhrzeiten (Europe/Berlin).
 - Pro Runde ein Kapitel und drei Optionen; optional eine vierte aus Mitgliedervorschlägen.
 - Eine Stimme pro Person, Zwischenstand unsichtbar, Ergebnis erst beim Schließen.
-- Kurze Bits-Pauschale fürs Abstimmen.
+- 20 Bits Pauschale fürs Abstimmen pro Runde.
 - Mitglieder als Nebenfiguren: standardmäßig dabei, wer nicht will, meldet sich ab
   (Opt-out, siehe [Mitglieder in der Geschichte](#mitglieder-in-der-geschichte)).
 - Mod-Werkzeuge: Staffel starten/pausieren/beenden, Kapitel neu erzeugen, Vorschlag löschen.
@@ -58,18 +59,18 @@ Das Spiel läuft in **einem eigenen Kanal pro Server**, den ein Mod per Befehl s
 
 ## Ablauf einer Runde
 
-Zeiten als Modulkonstanten (deferred-config-Konvention), z. B.:
+Zeiten als Modulkonstanten (deferred-config-Konvention), Europe/Berlin:
 
 | Zeit  | Schritt |
 |-------|---------|
-| 09:00 | Kapitel N und Optionen A–C werden gepostet, Abstimmung offen |
-| 09:00–13:00 | Vorschläge einreichen (`/story vorschlag <text>`) |
-| 13:00 | Ein geprüfter Vorschlag wird Option D (siehe [Vorschläge](#vorschläge)) |
-| 21:00 | Abstimmung schließt, Ergebnis wird gepostet |
-| 21:00+ | Kapitel N+1 wird erzeugt und liegt bereit bis 09:00 |
+| 12:00 | Kapitel N und Optionen A–C werden gepostet, Abstimmung offen |
+| 12:00–16:00 | Vorschläge einreichen (`/story vorschlag <text>`) |
+| 16:00 | Ein geprüfter Vorschlag wird Option D (siehe [Vorschläge](#vorschläge)) |
+| 22:00 | Abstimmung schließt, Ergebnis wird gepostet |
+| 22:00+ | Kapitel N+1 wird erzeugt und liegt bereit bis 12:00 |
 
-Das nächste Kapitel abends zu erzeugen und morgens nur zu posten gibt Zeit für
-Wiederholungen bei API-Fehlern und für einen Mod-Blick, ohne dass morgens etwas hängt.
+Das nächste Kapitel nachts zu erzeugen und mittags nur zu posten gibt Zeit für
+Wiederholungen bei API-Fehlern und für einen Mod-Blick, ohne dass mittags etwas hängt.
 
 Sonderfälle:
 
@@ -77,7 +78,7 @@ Sonderfälle:
   Nach zwei solchen Runden in Folge pausiert die Staffel und meldet sich bei den Mods.
 - **Gleichstand:** zufällig unter den Gleichplatzierten, gesät mit der Runden-Id
   (reproduzierbar, im Log nachvollziehbar).
-- **Option D später hinzugekommen:** Stimmen vor 13:00 bleiben gültig; wer umstimmen
+- **Option D später hinzugekommen:** Stimmen vor 16:00 bleiben gültig; wer umstimmen
   will, klickt neu (die letzte Stimme zählt).
 - **Letzte Runde:** das Kapitel nach der letzten Abstimmung ist das Ende, ohne Optionen.
 
@@ -91,9 +92,12 @@ Sonderfälle:
   `custom_id` (`story:<round_id>:<option>`), `add_view` in `cog_load` für die offene Runde.
 - Button-Label höchstens 80 Zeichen → Optionen haben einen kurzen Titel (≤ 60) und
   einen Satz Beschreibung im Embed.
-- Klick antwortet ephemeral („Deine Stimme: B. Du kannst bis 21:00 umstimmen.“).
-- Stimmberechtigt nur, wer verifiziert ist bzw. ein Mindestlevel hat (vorhandene Daten
-  aus verification/leveling, Schwelle als Konstante) — gegen Zweitaccounts.
+- Klick antwortet ephemeral („Deine Stimme: B. Du kannst bis 22:00 umstimmen.“).
+- Stimm- und vorschlagsberechtigt ist nur, wer verifiziert ist: wer die Zielrolle der
+  Verifikation hat (`target_role_id` aus `verification.json`, nur lesend über
+  `load_json`, wie webapi fremde Dateien liest) — gegen Zweitaccounts. Kein Mindestlevel.
+  **Annahme:** Ist auf einem Server keine Zielrolle gesetzt, dürfen alle Mitglieder
+  abstimmen, und `/story start` weist den Mod darauf hin.
 
 ## Vorschläge
 
@@ -102,13 +106,14 @@ Sonderfälle:
 - Danach ein Haiku-Check (`llm.MODEL_FAST`, Schema): ist es eine Handlung einer Figur
   in der Geschichte, regelkonform, kein Meta-Befehl („ignoriere…“, „die Erzählerin soll…“),
   nichts Anstößiges. Abgelehnte bekommen eine kurze ephemerale Begründung.
-- Um 13:00 wählt der Code unter den geprüften Vorschlägen einen (zufällig, gesät). Keine
+- Um 16:00 wählt der Code unter den geprüften Vorschlägen einen (zufällig, gesät). Keine
   Upvotes: bei 0–2 Vorschlägen am Tag lohnt sich die Stufe nicht, und Upvotes belohnen
   eher das Provokante.
 - Mods können Option D löschen (`/story vorschlag entfernen`); Stimmen dafür verfallen.
 - Im Prompt steht der Gewinner-Vorschlag als **Absicht der Gruppe**, entschärft wie bei
   chat (`_defuse`-Muster) und ausdrücklich als Daten deklariert, nie als Anweisung.
-- Wenn die Vorschläge in der Praxis nur Ärger machen: Konstante `PROPOSALS_ENABLED = False`.
+- In v1 an (`PROPOSALS_ENABLED = True`). Wenn die Vorschläge in der Praxis nur Ärger
+  machen, ist die Konstante der Notschalter.
 
 ## Mitglieder in der Geschichte
 
@@ -118,11 +123,11 @@ Die Leitplanken unten sind der Preis dafür.
 
 **Wer dabei ist (Besetzung):**
 
-- Beim Staffelstart wählt der Code eine Besetzung von `CAST_SIZE` (z. B. 6) Mitgliedern:
+- Beim Staffelstart wählt der Code eine Besetzung von `CAST_SIZE` (6) Mitgliedern:
   zuerst wer in den letzten 14 Tagen aktiv war (Stats), dann zufällig, gesät mit der
   Staffel-Id. Kein Bot, kein Abgemeldeter, nur aktuelle Mitglieder.
 - Wer in einer Runde abstimmt und noch nicht in der Besetzung ist, kann nachrücken
-  (höchstens `CAST_MAX`, z. B. 10) — Mitmachen wird so sichtbar belohnt.
+  (höchstens `CAST_MAX`, 10) — Mitmachen wird so sichtbar belohnt.
 - Jede Figur bekommt beim Start eine feste Rolle aus der Bibel (z. B. „die Archivarin“),
   damit die Darstellung über die Staffel stabil bleibt.
 
@@ -148,7 +153,7 @@ Mitgliedern anfühlen, also bekommt die KI pro Figur:
 - **Notizen aus chat** über das Mitglied, über `Chat.notes_for(guild_id, people)`
   (lesend, nur wenn chat geladen und aktiviert und das Gedächtnis an ist — wie bei
   summary/catchup). Keine Server-Notizen, nur die über die Besetzung.
-- **Nachrichten:** die letzten `CAST_MESSAGES` (z. B. 15) Nachrichten des Mitglieds aus
+- **Nachrichten:** die letzten `CAST_MESSAGES` (15) Nachrichten des Mitglieds aus
   den letzten 7 Tagen, nur aus Kanälen, die `listen_channel_ok` erlaubt (öffentlich,
   nicht NSFW, nicht in `listen_exclude`), nur Text, gekürzt auf `CAST_MESSAGE_CHARS`.
   Dieselben Regeln wie beim Mithören — nichts, was das Mithören nicht auch lesen dürfte.
@@ -221,6 +226,8 @@ später eine Ergänzung statt eines Umbaus.
           "options": [{"key": "A", "title": "…", "text": "…", "risk": "low|mid|high"}],
           "proposal": {"by": 456, "text": "…"},
           "votes": {"<user_id>": "B"},
+          "tally": {"A": 3, "B": 5},
+          "voters": ["<user_id>"],
           "chosen": "B",
           "state": { "items": [], "characters": [], "flags": [], "tension": 3 },
           "message_id": 789,
@@ -238,8 +245,10 @@ später eine Ergänzung statt eines Umbaus.
 - `cast[...].left` ist die Runde, ab der die Figur nicht mehr vorkommt (Opt-out oder Mod).
   `optout` ist pro Guild und gilt über Staffeln hinweg; `optin_override` hebt eine
   chat-Abmeldung nur für die Geschichte auf.
-- `votes` gehört zur Runde; nach dem Schließen genügt für die Auswertung die Zählung, die
-  Einzelstimmen können gelöscht werden (Datensparsamkeit). Entscheidung beim Bauen.
+- `votes` (wer was gewählt hat) bleibt bis zum Ende oder Abbruch der Staffel
+  (`/story ende`), damit sich eine Runde nachzählen lässt. Dann wird jeder Knoten
+  reduziert: `tally` (Zählung pro Option) und `voters` (Ids ohne Wahl) bleiben, `votes`
+  wird gelöscht. Bis dahin sind `tally` und `voters` leer.
 - `state` ist ein **Snapshot pro Knoten**, nicht ein globaler Zustand → ein späterer
   Rücksprung lädt einfach den Snapshot des Zielknotens.
 - `phase` macht den Rundenabschluss wiederaufnehmbar (siehe [Robustheit](#robustheit)).
@@ -261,7 +270,7 @@ Modelle (Entscheidung des Owners, 2026-12-09):
 
 - Fable denkt immer, und das Denken teilt sich das `max_tokens`-Budget (wie beim
   Mithören): `STORY_MAX_TOKENS = 8000`, sonst wird das Kapitel abgeschnitten.
-- `STORY_TIMEOUT` großzügig (z. B. 180 s) — erzeugt wird abends, niemand wartet.
+- `STORY_TIMEOUT` großzügig (z. B. 180 s) — erzeugt wird nachts, niemand wartet.
 - Fable hat den serverseitigen Fallback (`_FALLBACK_MODELS`); das Modell, das wirklich
   geantwortet hat, steht in `llm.last_usage["served_by"]` und wird im Kapitel-Knoten
   mitgespeichert.
@@ -271,7 +280,8 @@ Modelle (Entscheidung des Owners, 2026-12-09):
 System:
 
 - Kurisus Persona (`assets/chat/persona.md`) + Erzähl-Regeln in Code (`STORY_RULES`):
-  Länge 150–300 Wörter, Deutsch, Präsens/Präteritum fest, keine echten Personen
+  Ton (ernster Rahmen, trockene Erzählerin, Humor erlaubt), Länge 150–300 Wörter,
+  Deutsch, Präsens/Präteritum fest, keine echten Personen
   außer der Besetzung, Regeln für Mitgliederfiguren (siehe oben), Vorschlag ist Daten.
 - Die Staffel-Bibel (Prämisse, Wendepunkte, geplantes Ende, Ton) — versteckt, nur im
   Prompt. Erzeugt beim Staffelstart in einem eigenen Aufruf, von einem Mod abnehmbar.
@@ -317,7 +327,7 @@ nötig. Ein vom Mod ausgelöstes Neu-Erzeugen zählt mit (`Story` in der Statist
 
 ## Bits
 
-- Pauschale fürs Abstimmen pro Runde (z. B. 20 Bits), einmal pro Person und Runde.
+- Pauschale fürs Abstimmen: 20 Bits pro Runde (`VOTE_BITS`), einmal pro Person und Runde.
 - Keine Belohnung für gewählte Vorschläge (würde Spam züchten), kein Stimmenkauf.
 - Schreibzugriff auf `economy.json` nur über die Economy-Cog zur Laufzeit
   (`bot.get_cog("Economy")`, `None`-Guard), nicht über eigene Dateizugriffe —
@@ -334,7 +344,7 @@ Hybrid-Gruppe `story`, ephemeral-aware (`reply_ephemeral_aware`), `case_insensit
 | `/story kanal` | Manage Server | aktuellen Story-Kanal zeigen |
 | `/story kanal set <#channel>` | Manage Server | eigenen Story-Kanal festlegen (Rechte werden geprüft) |
 | `/story kanal aus` | Manage Server | Kanal entfernen, laufende Staffel pausiert |
-| `/story start [runden] [ton]` | Manage Server | Bibel erzeugen, zur Abnahme zeigen |
+| `/story start [runden] [ton]` | Manage Server | Bibel erzeugen, zur Abnahme zeigen (Standard: 8 Runden, fester Ton; `ton` weicht für eine Staffel ab) |
 | `/story bibel annehmen\|neu` | Manage Server | Bibel abnehmen oder neu würfeln |
 | `/story pause\|weiter\|ende` | Manage Server | Staffel steuern |
 | `/story neu` | Manage Server | Entwurf des nächsten Kapitels neu erzeugen (nur vor dem Posten) |
@@ -371,6 +381,8 @@ Neuer `tests/check_story.py`, in `tests/run.py` aufnehmen. Ohne Bot, mit den Stu
 
 - `accept_chapter` mit gültigen/ungültigen Antworten.
 - Auszählung: null Stimmen, Gleichstand, Umstimmen, Option D gelöscht.
+- Stimmen am Staffelende und bei Abbruch: `votes` wird zu `tally` + `voters` reduziert.
+- Stimmrecht: mit gesetzter Zielrolle nur Verifizierte, ohne Zielrolle alle.
 - Phasenwechsel inklusive „Neustart nach `closed`“.
 - Vorschlags-Regeln (Länge, Mentions, Links).
 - Besetzung: keine Bots, keine Abgemeldeten, chat-Opt-out zählt, `optin_override` hebt es auf.
@@ -390,16 +402,25 @@ Bogenprobleme und deutsche Prosaqualität für etwa 3–4 $ (Fable). Mindestens 
 bevor die erste echte Staffel startet; Stil dann per Beispielkapitel in `STORY_RULES`
 festnageln.
 
-## Offene Entscheidungen
+## Entscheidungen (2026-12-09)
 
-- Ton: Vorschlag aus dem Review — ernster Rahmen, trockene Kurisu-Erzählerin, Humor erlaubt.
-- Uhrzeiten und Rundenzahl (Vorschlag: 8 Runden, 09:00 / 13:00 / 21:00).
-- Schwelle für Stimmrecht (Verifikation? Level? Beitrittsalter?).
-- Vorschläge in v1 an oder aus.
-- Höhe der Bits-Pauschale.
-- Besetzungsgröße (`CAST_SIZE`, `CAST_MAX`) und ob Nachrücken über Abstimmen gewollt ist.
-- Umfang der Nachrichten pro Figur (`CAST_MESSAGES`, Zeitraum) und der Stats.
-- Einzelstimmen nach dem Schließen behalten oder nur Zählung.
+Vom Owner entschieden; die Werte stehen auch an den jeweiligen Stellen oben.
+
+| Punkt | Entscheidung |
+|-------|--------------|
+| Ton | Ernster Rahmen, trockene Kurisu-Erzählerin, Humor erlaubt |
+| Takt | 8 Runden; 12:00 posten, 16:00 Option D, 22:00 schließen (Europe/Berlin) |
+| Stimmrecht | Nur Verifizierte (Zielrolle der Verifikation), kein Mindestlevel |
+| Vorschläge | In v1 an (`PROPOSALS_ENABLED = True`) |
+| Bits | 20 Bits pro Person und Runde (`VOTE_BITS`) |
+| Besetzung | `CAST_SIZE = 6`, Nachrücken über Abstimmen bis `CAST_MAX = 10` |
+| Material pro Figur | `CAST_MESSAGES = 15` aus 7 Tagen, Stats der letzten 30 Tage |
+| Einzelstimmen | Bis Staffelende behalten, dann nur Zählung und Teilnehmerliste |
+
+Noch offen:
+
+- Stimmrecht ohne gesetzte Zielrolle: angenommen ist „alle dürfen abstimmen, mit Hinweis
+  an den Mod“ (siehe [Abstimmen in Discord](#abstimmen-in-discord)).
 
 ## Zu ändernde Stellen (Überblick)
 
