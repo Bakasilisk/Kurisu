@@ -1,6 +1,8 @@
 # Story-Spiel — Design (erste Version)
 
-Stand: 2026-12-09. Entwurf, noch kein Code. Konzept mit Opus erarbeitet, von Fable
+Stand: 2026-12-09. Bau in drei Abschnitten: gebaut sind die Spielregeln als reine
+Funktionen (`cogs/story.py`, `tests/check_story.py`); Modellaufrufe und Kontext, dann
+Befehle, Buttons und Timer fehlen noch, und der Cog wird noch nicht geladen. Konzept mit Opus erarbeitet, von Fable
 reviewt; dieses Dokument ist die reduzierte erste Version nach dem Review. Die offenen
 Entscheidungen sind entschieden (siehe [Entscheidungen](#entscheidungen-2026-12-09)).
 
@@ -74,8 +76,26 @@ Wiederholungen bei API-Fehlern und für einen Mod-Blick, ohne dass mittags etwas
 
 Sonderfälle:
 
+- **Später Start:** Eine Runde wird nur gepostet, wenn bis 22:00 noch mindestens
+  4 Stunden bleiben (`MIN_VOTING_SECONDS`), also zwischen 12:00 und 18:00, und nie am
+  selben Tag, an dem die vorige schloss. Sonst wartet sie auf den nächsten Tag. Kommt
+  der Bot um 21:50 zurück, entsteht so keine Runde ohne Stimmen. Das Ende hat keine
+  Abstimmung und darf ab 12:00 jederzeit erscheinen.
+- **Nach 16:00 gepostet:** Die Runde hat kein Vorschlagsfenster, also keine Option D.
+- **Während einer Pause** nimmt die Runde keine Stimmen und keine Vorschläge an, und es
+  gibt keine Bits (`votable_node` ist die eine Prüfung dafür). Dasselbe gilt ab der
+  Frist, auch wenn der Timer die Runde noch nicht geschlossen hat.
+- **Nach einer Pause:** Bleiben einer offenen Runde bei `/story weiter` weniger als
+  4 Stunden, schließt sie erst am nächsten 22:00, das so viel Zeit lässt. Die Stimmen
+  bleiben.
 - **Null Stimmen:** die Erzählerin wählt (Option mit Risiko `niedrig`, sonst A).
-  Nach zwei solchen Runden in Folge pausiert die Staffel und meldet sich bei den Mods.
+  Nach zwei solchen Runden in Folge wählt sie noch, dann pausiert die Staffel vor dem
+  Erzeugen des nächsten Kapitels und meldet sich bei den Mods. Nach `/story weiter`
+  pausiert jede weitere Runde ohne Stimmen erneut. Bekannte Grenze: Eine Runde, die
+  wegen eines Ausfalls niemand sehen konnte, zählt dabei mit.
+- **Ausfall über die Frist hinaus:** Die Runde schließt beim ersten Tick danach mit den
+  Stimmen, die da sind. Die nächste Runde erscheint frühestens am Tag nach dem
+  tatsächlichen Schließen (`closed_at`).
 - **Gleichstand:** zufällig unter den Gleichplatzierten, gesät mit der Runden-Id
   (reproduzierbar, im Log nachvollziehbar).
 - **Option D später hinzugekommen:** Stimmen vor 16:00 bleiben gültig; wer umstimmen
@@ -101,7 +121,17 @@ Sonderfälle:
 
 ## Vorschläge
 
-- `/story vorschlag <text>`, slash-only, ephemeral. Ein Vorschlag pro Person und Runde.
+- `/story vorschlag <text>`, slash-only, ephemeral. Ein Vorschlag pro Person und Runde,
+  auch wenn er abgelehnt wurde: sonst ließe sich die Prüfung austesten. Ein Verstoß
+  gegen die harten Regeln zählt nicht als Vorschlag.
+- Option D zählt für die Spannung als Risiko `mid`, weil das Modell dafür keines liefert.
+- Ein Vorschlag darf keinen Abgemeldeten oder Herausgenommenen nennen (harte Regel im
+  Code, dieselbe Namensprüfung wie beim Kapitel): Option D ist so öffentlich wie ein Kapitel.
+- Fällt die Prüfung aus (API-Fehler), wird der Vorschlag vergessen und darf neu
+  eingereicht werden. Ein Urteil, das erst nach 16:00 eintrifft, kommt zu spät.
+- Option D lässt sich nur löschen, solange die Runde offen ist.
+- Ein Vorschlag, dessen Titel einer vorhandenen Option gleicht (ohne Groß-/Kleinschreibung),
+  wird nicht gezogen: zwei Buttons mit demselben Label wären nicht zu unterscheiden.
 - Harte Regeln im Code: ≤ 120 Zeichen, keine Mentions, keine Links, kein Markdown-Kram.
 - Danach ein Haiku-Check (`llm.MODEL_FAST`, Schema): ist es eine Handlung einer Figur
   in der Geschichte, regelkonform, kein Meta-Befehl („ignoriere…“, „die Erzählerin soll…“),
@@ -195,7 +225,10 @@ Rahmen dafür:
 **Was der Code prüft (in `accept_chapter`):**
 
 - Kein Name eines Abgemeldeten oder Herausgenommenen im Kapitel und in den Optionen
-  (Wortgrenzen-Treffer wie `names_hits` in chat; Namen ab 3 Zeichen). Treffer → neu
+  (Wortgrenzen-Treffer wie `names_hits` in chat; Namen ab 3 Zeichen; auch mit
+  Genitiv-s wie „Rins“; Verzierungen um den Namen zählen nicht; die häufigsten Wörter
+  wie „der“ oder „und“ gelten nie als Name). Dieselbe Prüfung gilt für die
+  Zustandsänderungen des Kapitels. Treffer → neu
   erzeugen, beim zweiten Mal Pause und Meldung an die Mods.
 - Ein Mod kann ein gepostetes Kapitel zurückziehen (`/story neu` gilt dann auch für das
   laufende Kapitel; die Stimmen der Runde verfallen).
@@ -209,46 +242,76 @@ später eine Ergänzung statt eines Umbaus.
 ```json
 {
   "<guild_id>": {
-    "enabled": true,
     "channel_id": 123,
+    "seasons": 1,
     "season": {
       "id": 1,
-      "status": "running | paused | finished",
+      "status": "setup | running | paused | finished",
+      "pause_reason": null,
       "rounds_total": 8,
+      "tone": null,
       "cast": { "<user_id>": {"name": "…", "role": "…", "since": 1, "left": null} },
-      "bible": { "premise": "...", "beats": ["..."], "ending": "...", "tone": "..." },
+      "bible": { "premise": "...", "beats": ["..."], "ending": "...", "tone": "...", "roles": ["..."] },
       "current_node": "n7",
+      "next_node": 8,
       "nodes": {
         "n7": {
+          "id": "n7",
           "parent": "n6",
           "round": 7,
           "chapter": "…",
           "options": [{"key": "A", "title": "…", "text": "…", "risk": "low|mid|high"}],
+          "opens_at": 0, "proposal_at": 0, "closes_at": 0, "closed_at": 0,
+          "proposals": {"<user_id>": {"text": "…", "ok": true}},
           "proposal": {"by": 456, "text": "…"},
+          "proposal_done": true,
           "votes": {"<user_id>": "B"},
+          "paid": [456],
           "tally": {"A": 3, "B": 5},
-          "voters": ["<user_id>"],
+          "voters": [456],
           "chosen": "B",
+          "chosen_by": "vote | tie | narrator",
           "state": { "items": [], "characters": [], "flags": [], "tension": 3 },
+          "served_by": "claude-fable-5-2",
           "message_id": 789,
           "phase": "draft | open | closed | resolved"
         }
       }
     },
     "next_draft": null,
-    "optout": ["<user_id>"],
-    "optin_override": ["<user_id>"]
+    "optout": [456],
+    "optin_override": [456]
   }
 }
 ```
 
-- `cast[...].left` ist die Runde, ab der die Figur nicht mehr vorkommt (Opt-out oder Mod).
+- Kein `enabled`: Ein- und Ausschalten pro Server macht `.feature`. `seasons` zählt die
+  Staffel-Ids hoch.
+- `status: setup` ist die Zeit zwischen `/story start` und der Abnahme der Bibel.
+- `bible.roles` sind die Rollen für die Besetzung (mindestens `CAST_MAX`). Eine Rolle
+  wird nie weitergegeben, und wer die Besetzung verlassen hat, kehrt nicht zurück.
+- Die Fristen (`opens_at`, `proposal_at`, `closes_at`, Epoch) setzt der Code beim Posten.
+  Aus ihnen und `phase` berechnet `due_step` den einen fälligen Schritt.
+- `proposals` hält die eingereichten Vorschläge nur während des Fensters; nach dem
+  Ziehen von Option D werden sie gelöscht.
+- `paid` ist, wer für die Runde Bits bekommen hat. Das steht getrennt von `votes`, weil
+  Stimmen verfallen können (Option D gelöscht) und ein neues Abstimmen nicht doppelt
+  zahlen darf.
+- `chosen_by` hält fest, wie die Wahl zustande kam. Die Regel „zweimal null Stimmen“
+  liest es, und es bleibt nach der Reduktion der Stimmen als Spur.
+- `next_draft` ist das fertig erzeugte nächste Kapitel als Knoten mit `phase: draft`,
+  der erst beim Posten in den Baum kommt.
+
+- `cast[...].left` ist die Runde, deren Kapitel die Figur aus der Handlung nimmt; danach
+  kommt sie nicht mehr vor (Opt-out oder Mod, `take_out`). Ein schon geschriebenes, noch
+  nicht gepostetes Kapitel wird dabei verworfen und neu erzeugt, und der geerbte Zustand
+  wird von ihrem Namen bereinigt. Wer vor dem ersten Kapitel geht, war nie in der Besetzung.
   `optout` ist pro Guild und gilt über Staffeln hinweg; `optin_override` hebt eine
   chat-Abmeldung nur für die Geschichte auf.
 - `votes` (wer was gewählt hat) bleibt bis zum Ende oder Abbruch der Staffel
   (`/story ende`), damit sich eine Runde nachzählen lässt. Dann wird jeder Knoten
   reduziert: `tally` (Zählung pro Option) und `voters` (Ids ohne Wahl) bleiben, `votes`
-  wird gelöscht. Bis dahin sind `tally` und `voters` leer.
+  und `paid` werden gelöscht. Bis dahin sind `tally` und `voters` leer.
 - `state` ist ein **Snapshot pro Knoten**, nicht ein globaler Zustand → ein späterer
   Rücksprung lädt einfach den Snapshot des Zielknotens.
 - `phase` macht den Rundenabschluss wiederaufnehmbar (siehe [Robustheit](#robustheit)).
