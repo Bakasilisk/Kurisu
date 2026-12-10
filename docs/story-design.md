@@ -1,7 +1,8 @@
 # Story-Spiel — Design (erste Version)
 
 Stand: 2026-12-09. Bau in drei Abschnitten: gebaut sind die Spielregeln als reine
-Funktionen (`cogs/story.py`, `tests/check_story.py`); Modellaufrufe und Kontext, dann
+Funktionen (`cogs/story.py`, `tests/check_story.py`) und die Modellaufrufe mit dem
+Material über die Besetzung (`tests/check_story_model.py`, `scripts/story_dryrun.py`);
 Befehle, Buttons und Timer fehlen noch, und der Cog wird noch nicht geladen. Konzept mit Opus erarbeitet, von Fable
 reviewt; dieses Dokument ist die reduzierte erste Version nach dem Review. Die offenen
 Entscheidungen sind entschieden (siehe [Entscheidungen](#entscheidungen-2026-12-09)).
@@ -187,10 +188,15 @@ Mitgliedern anfühlen, also bekommt die KI pro Figur:
   den letzten 7 Tagen, nur aus Kanälen, die `listen_channel_ok` erlaubt (öffentlich,
   nicht NSFW, nicht in `listen_exclude`), nur Text, gekürzt auf `CAST_MESSAGE_CHARS`.
   Dieselben Regeln wie beim Mithören — nichts, was das Mithören nicht auch lesen dürfte.
-  Abgerufen einmal pro Runde beim Erzeugen, nicht gespeichert.
+  Abgerufen einmal pro Runde beim Erzeugen, nicht gespeichert. **Annahme:** Ist das
+  Mithören oder das Gedächtnis auf dem Server aus (oder chat nicht geladen), werden
+  gar keine Nachrichten gelesen; die Geschichte hat dann nur Notizen und Stats.
 - **Stats** aus `stats.db` (nur lesend, eigene Verbindung wie webapi): Nachrichten der
-  letzten 30 Tage, aktivste Kanäle und Tageszeiten, Voice-Minuten. Nur Zahlen und
-  Kanalnamen.
+  letzten 30 Tage, die drei aktivsten Kanäle, die aktivste Stunde, Voice-Minuten. Nur
+  Zahlen und Kanalnamen, und Namen nur von Kanälen, die jeder sehen kann, die nicht
+  altersbeschränkt sind und die kein Mod vom Mithören ausgeschlossen hat.
+- Von den chat-Notizen gehen nur die über Mitglieder der Besetzung mit, der Teil über
+  den Server bleibt draußen.
 
 Rahmen dafür:
 
@@ -230,6 +236,25 @@ Rahmen dafür:
   wie „der“ oder „und“ gelten nie als Name). Dieselbe Prüfung gilt für die
   Zustandsänderungen des Kapitels. Treffer → neu
   erzeugen, beim zweiten Mal Pause und Meldung an die Mods.
+- Gesperrt sind alle Namen, die für das Mitglied bekannt sind: Anzeigename, Kontoname,
+  globaler Name, der in der Besetzung gespeicherte Name und die Namen, die chat für
+  Abgemeldete führt. Zwei Ausnahmen: Das Kapitel, das eine Figur aus der Handlung
+  nimmt, darf sie noch nennen, und ein Name, den auch jemand in der Besetzung trägt,
+  ist kein Ablehnungsgrund.
+- Vor jedem Kapitel verlässt die Besetzung, wer inzwischen abgemeldet ist (`sync_cast`).
+  Ändert sich während des Modellaufrufs etwas daran, wer vorkommen darf (Abmeldung,
+  neuer Name, Pause, Ende), wird die Antwort verworfen und nach 5 Minuten
+  (`STALE_RETRY_SECONDS`) neu angefragt. Das zählt nicht als Fehlschlag. Dieselbe
+  Prüfung läuft schon nach dem Sammeln des Materials, vor dem Senden: Für jemanden, der
+  sich währenddessen abmeldet, verlässt nichts den Server.
+- Eine chat-Notiz über eine Figur, die einen Gesperrten nennt, geht nicht mit (chat
+  behält beim Abmelden die Notizen, die es schon hatte).
+- In den früheren Kapiteln, die das Modell im Wortlaut bekommt, steht für jeden, der die
+  Besetzung verlassen hat, die Rolle statt des Namens (`_recast`). Bekannte Grenze: Die
+  Vorschlagsprüfung bekommt das laufende Kapitel unverändert.
+- Lässt sich nicht feststellen, wer abgemeldet ist (chat wirft einen Fehler, seine Datei
+  ist nicht lesbar), wird nichts gesendet und später neu versucht; nach vier Malen
+  pausiert die Staffel mit `error`.
 - Ein Mod kann ein gepostetes Kapitel zurückziehen (`/story neu` gilt dann auch für das
   laufende Kapitel; die Stimmen der Runde verfallen).
 
@@ -248,6 +273,8 @@ später eine Ergänzung statt eines Umbaus.
       "id": 1,
       "status": "setup | running | paused | finished",
       "pause_reason": null,
+      "gen_failures": 0,
+      "retry_at": 0,
       "rounds_total": 8,
       "tone": null,
       "cast": { "<user_id>": {"name": "…", "role": "…", "since": 1, "left": null} },
@@ -288,6 +315,10 @@ später eine Ergänzung statt eines Umbaus.
 - Kein `enabled`: Ein- und Ausschalten pro Server macht `.feature`. `seasons` zählt die
   Staffel-Ids hoch.
 - `status: setup` ist die Zeit zwischen `/story start` und der Abnahme der Bibel.
+- `pause_reason` sagt, warum pausiert ist: `no_votes`, `api` (Anfragen schlugen
+  wiederholt fehl), `error` (ein anderer Fehler auf dem Weg dorthin) oder `chapter_<grund>` (das Kapitel fiel zweimal durch die Prüfung,
+  z. B. `chapter_names`). `gen_failures` und `retry_at` zählen fehlgeschlagene
+  Anfragen und halten fest, ab wann die nächste erlaubt ist.
 - `bible.roles` sind die Rollen für die Besetzung (mindestens `CAST_MAX`). Eine Rolle
   wird nie weitergegeben, und wer die Besetzung verlassen hat, kehrt nicht zurück.
 - Die Fristen (`opens_at`, `proposal_at`, `closes_at`, Epoch) setzt der Code beim Posten.
@@ -344,10 +375,15 @@ System:
 
 - Kurisus Persona (`assets/chat/persona.md`) + Erzähl-Regeln in Code (`STORY_RULES`):
   Ton (ernster Rahmen, trockene Erzählerin, Humor erlaubt), Länge 150–300 Wörter,
-  Deutsch, Präsens/Präteritum fest, keine echten Personen
+  Deutsch, Präteritum in der dritten Person, keine echten Personen
   außer der Besetzung, Regeln für Mitgliederfiguren (siehe oben), Vorschlag ist Daten.
-- Die Staffel-Bibel (Prämisse, Wendepunkte, geplantes Ende, Ton) — versteckt, nur im
-  Prompt. Erzeugt beim Staffelstart in einem eigenen Aufruf, von einem Mod abnehmbar.
+  Fehlt die Persona-Datei, erzählt sie nur nach den Regeln.
+- Die Staffel-Bibel (Prämisse, Wendepunkte, geplantes Ende, Ton, Rollen) — versteckt,
+  nur im Prompt. Erzeugt beim Staffelstart in einem eigenen Aufruf (`BIBLE_RULES`,
+  geprüft von `accept_bible`), von einem Mod abnehmbar. Die Rollen werden zufällig an
+  Mitglieder vergeben, deren Geschlecht niemand kennt: Die Bibel soll sie so
+  formulieren, dass sie zu jeder Person passen, und keine Rolle ist Schurke, Narr,
+  Opfer oder Schwarm.
 
 User-Turn:
 
@@ -431,8 +467,12 @@ ein Neustart verpasste Schritte beim nächsten Tick nach (Muster der Reminders-L
 - Jeder Schritt ist über `phase` idempotent: `open` → schließen setzt erst `closed` und
   speichert, dann `chosen`, dann Erzeugen → `next_draft`, dann `resolved`. Ein Neustart
   mitten drin macht beim nächsten Tick an der richtigen Stelle weiter.
-- API-Fehler: Wiederholung beim nächsten Tick, höchstens `GEN_RETRIES` mal; danach
-  Pause und Meldung im Mod-Log (palantir oder Kanal-Nachricht an Mods).
+- API-Fehler: neuer Versuch frühestens nach 15 Minuten (`GEN_RETRY_SECONDS`), nach
+  vier Fehlschlägen in Folge (`GEN_RETRIES`) Pause und Meldung im Mod-Log (palantir
+  oder Kanal-Nachricht an Mods). `/story weiter` setzt den Zähler zurück.
+- Antwort fällt durch die Prüfung: sofort ein zweiter Versuch (`GEN_ATTEMPTS`), dann
+  Pause mit dem Grund. Die Bibel wird genauso zweimal angefragt; scheitert sie, sieht
+  der Mod den Grund und startet neu.
 - Gepostete Nachricht gelöscht: Runde läuft weiter, `/story` zeigt sie neu an.
 - `.cog reload story` darf keine Runde verlieren: alles Wichtige liegt in `story.json`,
   Views werden in `cog_load` neu registriert.
@@ -460,7 +500,9 @@ Neuer `tests/check_story.py`, in `tests/run.py` aufnehmen. Ohne Bot, mit den Stu
 
 Skript `scripts/story_dryrun.py` (Muster `scripts/prompt_eval.py`: fragt vor echten
 Kosten, eigene Statistik im Temp-Ordner): erzeugt eine Bibel und spielt eine ganze
-Staffel mit Zufallsstimmen durch, schreibt alle Kapitel in eine Datei. Zeigt Drift,
+Staffel mit erfundener Besetzung und Zufallsstimmen durch, schreibt alle Kapitel in eine
+Datei (`python scripts/story_dryrun.py [--rounds N] [--seed S] [--tone TEXT] [--out FILE]`).
+Ohne Notizen, Nachrichten und Stats echter Mitglieder und ohne Vorschläge. Zeigt Drift,
 Bogenprobleme und deutsche Prosaqualität für etwa 3–4 $ (Fable). Mindestens einmal laufen lassen,
 bevor die erste echte Staffel startet; Stil dann per Beispielkapitel in `STORY_RULES`
 festnageln.
@@ -484,6 +526,8 @@ Noch offen:
 
 - Stimmrecht ohne gesetzte Zielrolle: angenommen ist „alle dürfen abstimmen, mit Hinweis
   an den Mod“ (siehe [Abstimmen in Discord](#abstimmen-in-discord)).
+- Nachrichten der Besetzung ohne Mithören: angenommen ist „keine Nachrichten, wenn das
+  Mithören aus ist“ (siehe [Mitglieder in der Geschichte](#mitglieder-in-der-geschichte)).
 
 ## Zu ändernde Stellen (Überblick)
 
