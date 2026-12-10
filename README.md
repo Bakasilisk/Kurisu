@@ -22,6 +22,7 @@ local SQLite database (`stats.db`) for server statistics. Command prefix is `.`.
   [Catchup](#catchup) ·
   [Explain](#explain) ·
   [Chat](#chat) ·
+  [Story](#story) ·
   [Reminders](#reminders) ·
   [Tickets](#tickets) ·
   [Export](#export) ·
@@ -36,7 +37,7 @@ local SQLite database (`stats.db`) for server statistics. Command prefix is `.`.
 ## Features
 
 Moderation, palantir, management, help, captions, aidetect, trace, anilist, summary, reminders,
-tickets, export, and stats commands are also available as `/` slash commands with autocomplete
+tickets, export, stats, and story commands are also available as `/` slash commands with autocomplete
 descriptions; slash invocations reply ephemerally (visible only to the invoker) while `.`
 invocations reply publicly — except captions, aidetect, trace, and anilist, whose results always
 reply publicly regardless of invocation method. Summary's two commands are also the ones where `/`
@@ -44,7 +45,9 @@ and `.` differ in *who* may run them, not just visibility: `/summary` and `/catc
 everyone, while `.summary` and `.catchup` require Manage Server (or the bot owner) — see
 [Summary](#summary) and [Catchup](#catchup). Chat's `ask` is public either way, since its answers
 are meant to be replied to; on `/ask`, a refusal made before she starts answering (limit reached, disabled, …) is
-private, while a failure after that point is posted publicly.
+private, while a failure after that point is posted publicly. Story follows the same rule
+(`/` private, `.` public), but some of its commands exist only as `/` commands, and its replies
+are in German — see [Story](#story).
 The economy sinks (`slots`) are prefix-only and public, matching the rest of the economy
 cog. The other cogs are prefix-only.
 
@@ -708,6 +711,84 @@ Anthropic API. While someone on the server has opted out, a note she is about to
 too, with the message it came from, the part of the conversation that request already held, and
 all names of the opted-out members (see Memory).
 
+### Story
+
+The server plays one story together: Kurisu narrates one chapter per day in a channel of its
+own, and the members vote with buttons on how it goes on. A season is a few rounds long and ends
+with a final chapter.
+
+| Command | Does | Requires |
+|---|---|---|
+| `story` / `story status` | The current round, its times and your own vote; with `/` also the open round with its buttons, shown privately to you (so a round whose message was deleted can still be voted on), with `.` only text and a link | — |
+| `story vorschlag <text>` | Propose an action for option D, checked before it counts (slash only; needs the verification role if one is set) | — |
+| `story optout` | Stop appearing as a character; tells you what is sent to the API (slash only) | — |
+| `story optin` | Appear as a character again, also if you opted out of chat's memory (slash only) | — |
+| `story besetzung` / `story besetzung zeigen` | Who plays along, with their roles (nobody is pinged); never who has opted out, and no names at all while the bot can't tell who has | — |
+| `story besetzung entfernen <member>` | Take a member out of the cast | Manage Server |
+| `story kanal` / `story kanal zeigen` | Show the story channel | Manage Server |
+| `story kanal set <#channel>` | Set the story channel (the bot's permissions there are checked); changing it during a season re-posts the open round there and removes the old buttons | Manage Server |
+| `story kanal aus` | Remove the story channel and pause a running season | Manage Server |
+| `story start [runden] [ton]` | Draft the season plan ("bible") for review (slash only); 8 rounds by default, `ton` changes the tone for this season; warns if no verification role is set | Manage Server |
+| `story bibel` / `story bibel zeigen` | Show the draft plan, privately (slash only) | Manage Server |
+| `story bibel annehmen` | Accept the plan: picks the cast and announces the season in the channel | Manage Server |
+| `story bibel neu` | Draft a new plan (slash only) | Manage Server |
+| `story pause` | Pause the season | Manage Server |
+| `story weiter` | Resume; checks the channel and re-posts a missing round | Manage Server |
+| `story ende` | End the season early | Manage Server |
+| `story neu` | Discard the chapter that is written but not yet posted; it is written again | Manage Server |
+| `story zurueckziehen` | Take back a chapter that is already posted: its messages are deleted, its votes lapse, who joined or left the cast in that round is undone, the chapter is written again | Manage Server |
+| `story streichen` | Remove option D from the open round (its votes lapse) | Manage Server |
+
+**Schedule (Europe/Berlin).** At 12:00 the chapter is posted with options A–C. Until 16:00
+members can propose an action with `story vorschlag`; at 16:00 one of the approved proposals
+becomes option D. At 22:00 the vote closes and the result is posted, and the next chapter is
+written overnight so it is ready at 12:00. A round is only posted between 12:00 and 18:00, so a
+round never opens with less than four hours to vote, and never on the day the previous one
+closed; otherwise it waits for the next day. A round posted after 16:00 has no option D. The
+chapter after the last vote is the ending, without options.
+
+**Voting.** One vote per person; the last click counts, so you can change your vote until the
+round closes. The standings stay hidden until then, and the options do not show how risky they
+are. A vote or a proposal needs the verification target role when one is set (see
+[Verification](#verification)); without one, every member may take part. Everyone who votes
+gets 20 bits once per round, paid through the [Economy](#economy) cog — none if economy is off
+on the server. The first vote's reply says so, and also that voters can appear as a character
+and how to opt out.
+
+**Season.** A season has 8 rounds by default (3–10 with `story start`). A mod reviews the
+season plan privately before it starts: `story start` drafts it, `story bibel neu` redraws it,
+`story bibel annehmen` starts the season. Without a story channel no season can start.
+
+**Members in the story.** Members appear as side characters without opting in; whoever doesn't
+want to uses `/story optout`, at any time. The initial cast is 6 recently active members; members
+who vote can join it as the rounds close, up to 10 (only current members who haven't opted out).
+Someone who opted out of chat's memory (`/mynotes optout`) counts as opted out here too, until
+they run `/story optin`. An opted-out or removed member leaves the story with the next chapter;
+a chapter already written that still uses them is not posted but written again. An option that
+names a member who has opted out or left since is shown without its text in what the bot posts
+from then on (the votes for it still count).
+For every cast member the Anthropic API receives the name, the notes chat keeps about them, some
+of their recent messages from public channels the [chat](#chat) listening may read, and activity
+numbers. Nothing of or about opted-out members is sent; while the bot can't tell who has opted
+out, `story bibel annehmen` stops, no chapter is posted and `story besetzung` names nobody.
+
+**Channel.** The story runs in one channel per server, set by a mod. The bot needs View Channel,
+Send Messages, Embed Links and Read Message History there. If the channel is deleted or the bot loses
+those permissions, the season pauses and the mods are told in the mod-log channel (the story
+channel gets only a neutral line). Chapters are embeds with the options as fields and the
+deadlines in the footer.
+
+**Pauses.** A season pauses by itself after two rounds in a row without votes (the narrator
+picks the winner of those rounds), after repeated API failures, or when a chapter is refused
+twice by the code's checks (for example because it names someone who opted out); the reason
+goes to the mods. `story weiter` resumes.
+
+Powered by the best model (`claude-fable-5-2`) for chapters and the season plan and the fast
+model (`claude-haiku-5-5`) for checking proposals; a season of 8 rounds costs about 3–4 USD. It
+requires `ANTHROPIC_API_KEY`. Replies of this cog are in German, like the command names and the
+story. The vote buttons survive restarts and `.cog reload story`; new slash commands need a full
+restart to sync. Can be disabled per server with `.feature disable story`.
+
 ### Reminders
 
 | Command | Does |
@@ -931,6 +1012,7 @@ manual setup needed:
 | `prompt_evals.json` | The last result of the prompt checks run from the web dashboard (pass counts, failure reasons with the model's answers to the invented cases, tokens, cost), and when the last run ended (for the cooldown) |
 | `reminders.json` | Pending reminders |
 | `tickets.json` | Ticket channel per server, open/closed tickets with transcripts |
+| `story.json` | Per server the story state: channel, the current season (plan, cast, chapters, who voted what until the season ends, then only the counts and who took part), and the members who opted out; the last season stays until the next one starts; gitignored |
 | `stats.db` | Server statistics (SQLite — the one non-JSON data file) |
 
 Palantir additionally stores archived attachment bytes under `palantir_attachments/` when
@@ -1005,7 +1087,9 @@ archiving is turned on.
 
 `tests/` holds offline checks for the chat cog (answers, notes, listening, tidying up), the
 prompt checks (with canned answers, see below), the usage statistics, `/summary`, the name
-triggers and the web API. They never start the bot: Discord
+triggers, the web API and the story game: `check_story.py` (the rules), `check_story_model.py`
+(the requests to the model and the material about the cast) and `check_story_discord.py` (timer,
+buttons and commands). They never start the bot: Discord
 objects and Claude's answers are fakes, and the data files are redirected to a temp folder.
 
 ```bash
@@ -1051,6 +1135,18 @@ exported `ANTHROPIC_API_KEY`) and says which of the two it used, and writes no d
 start a run from kurisu-web's Health page (`POST /api/evals`); those requests appear in the
 usage statistics under "global" as `Evals/reply`, `Evals/listen`, `Evals/tidy` and
 `Evals/names`, and the last result is kept in `prompt_evals.json`.
+
+### Story dry run
+
+`scripts/story_dryrun.py` plays a whole [Story](#story) season against the real model with an
+invented cast and random votes, and writes all chapters to a file, to judge drift, the arc and the
+German prose before a first real season. It uses no notes, messages or statistics of real members
+and no proposals. Like the prompt checks it **costs real money** (about 3–4 USD for a full
+season), asks before sending, and keeps its usage statistics in a temporary folder:
+
+```bash
+.venv/bin/python scripts/story_dryrun.py [--rounds N] [--seed S] [--tone TEXT] [--out FILE]
+```
 
 ## Running as a Background Service (systemd)
 

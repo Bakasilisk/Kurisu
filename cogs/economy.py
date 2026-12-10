@@ -1,3 +1,4 @@
+import logging
 import random
 import time
 
@@ -13,6 +14,8 @@ from .management import (
     require_outranks,
 )
 from .storage import data_path, load_json, save_json_atomic
+
+logger = logging.getLogger(__name__)
 
 ECONOMY_FILE = data_path("economy.json")
 
@@ -59,6 +62,18 @@ class Economy(commands.Cog):
         commands (e.g. `balance`) so looking someone up doesn't start
         persisting an empty account for them."""
         return self.data.get(str(guild_id), {}).get(str(user_id), {"balance": 0, "last_payday": 0.0})
+
+    def grant(self, guild_id: int, user_id: int, amount: int, reason: str) -> bool:
+        """The one way for another cog to pay a member bits (it calls this via
+        `bot.get_cog("Economy")`, cogs never import each other). False, and no
+        change, unless `amount` is a positive int."""
+        if type(amount) is not int or amount <= 0:
+            return False
+        entry = self._account(guild_id, user_id)
+        entry["balance"] += amount
+        self._save()
+        logger.info("economy grant | guild=%s user=%s amount=%s reason=%s", guild_id, user_id, amount, reason)
+        return True
 
     async def cog_check(self, ctx):
         return ctx.guild is None or cog_enabled(self.bot, ctx.guild.id, "economy")

@@ -2,7 +2,7 @@
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _setup import *
-import datetime, json
+import copy, datetime, json
 from cogs import story
 story.STORY_FILE = os.path.join(TMP, "story_test.json")
 NS = types.SimpleNamespace
@@ -277,6 +277,128 @@ ok(story.new_season(store["2"], rounds=99)["rounds_total"] == story.ROUNDS_MAX a
 cog = story.Story(NS(get_cog=lambda n: None))
 cog._guild(1)["channel_id"] = 42; cog._save()
 ok(json.load(open(story.STORY_FILE))["1"]["channel_id"] == 42 and story.Story(NS()).data["1"]["channel_id"] == 42, "the cog saves to and loads from its file")
+
+# ---- node fields for the messages ----
+g, s = fresh(); draft(g, s)
+ok(g["next_draft"]["result_id"] is None and g["next_draft"]["resync"] is False and g["next_draft"]["message_id"] is None, "a fresh draft knows no message yet")
+ok(g["next_draft"]["channel_id"] is None and g["next_draft"]["result_channel_id"] is None, "nor the channels of its messages")
+node = story.post_draft(g, at(10, 12))
+ok(node["result_id"] is None and node["resync"] is False, "posting keeps the new fields")
+
+# ---- starting a season ----
+def setup_season(bible=True):
+    g = story.guild_story({}, 1); s = story.new_season(g)
+    if bible: s["bible"] = {"roles": [f"Rolle {i}" for i in range(12)]}
+    return g, s
+members = [(i, False) for i in range(1, 11)] + [(50, True)]
+names = {uid: f"M{uid}" for uid in range(1, 11)}; names[50] = "Bot"
+g, s = setup_season(bible=False); before = copy.deepcopy(g)
+ok(story.begin_season(g, members, names=names, seed="s") is None and g == before, "no bible: the season does not start")
+g, s = setup_season(); s["status"] = "paused"; before = copy.deepcopy(g)
+ok(story.begin_season(g, members, names=names, seed="s") is None and g == before, "not in setup: the season does not start again")
+ok(story.begin_season(story.guild_story({}, 2), members, names=names, seed="s") is None, "no season: nothing to start")
+g, s = setup_season()
+added = story.begin_season(g, members, active=[9, 50, 3, 4], excluded={3, 5}, names={k: v for k, v in names.items() if k != 4}, seed="s")
+ok(added[0] == 9 and len(added) == story.CAST_SIZE - 1 and not {3, 4, 5, 50} & set(added) and added == [int(uid) for uid in s["cast"]], "cast picked: active first, no bot, nobody excluded, a member without a name left out: %r" % added)
+ok([s["cast"][str(uid)]["role"] for uid in added] == [f"Rolle {i}" for i in range(len(added))] and s["cast"]["9"] == {"name": "M9", "role": "Rolle 0", "since": 1, "left": None}, "roles from the bible, in round 1: %r" % s["cast"])
+ok(s["status"] == "running" and s["pause_reason"] is None and story.due_step(g, at(10, 9)) == "generate", "the season runs, chapter 1 is due")
+g, s = setup_season()
+ok(story.begin_season(g, [(50, True)], names=names, seed="s") == [] and s["cast"] == {} and s["status"] == "running", "an empty cast still starts")
+
+# ---- moving up into the cast ----
+g, s, node = open_round()
+story.add_cast(s, 2, "Alt", 1); story.add_cast(s, 3, "Weg", 1); story.leave_cast(s, 3, 1)
+for uid in (2, 7, 3, 5, 99, 6): story.cast_vote(node, uid, "A", at(10, 13))
+story.cast_vote(node, 7, "B", at(10, 14))
+added = story.join_cast(s, node, {2: "Alt", 3: "Weg", 5: "Fünf", 6: "Sechs", 7: "Sieben"})
+ok(added == [7, 5, 6] and s["cast"]["7"] == {"name": "Sieben", "role": "Rolle 2", "since": 2, "left": None} and "99" not in s["cast"] and len(s["cast"]) == 5 and s["cast"]["3"]["left"] == 2, "voters join in the order of their first vote, only eligible ones, nobody twice: %r" % added)
+ok(story.join_cast(s, node, {5: "Fünf", 7: "Sieben"}) == [], "joining again adds nobody")
+g, s, node = open_round()
+for uid in range(1, 9): story.add_cast(s, uid, f"M{uid}", 1)
+for uid in (1, 20, 21, 22): story.cast_vote(node, uid, "A", at(10, 13))
+ok(story.join_cast(s, node, {uid: f"M{uid}" for uid in (1, 20, 21, 22)}) == [20, 21] and len(s["cast"]) == story.CAST_MAX and "22" not in s["cast"], "joining stops at CAST_MAX")
+node["votes"] = None
+ok(story.join_cast(s, node, {22: "M22"}) == [], "reduced votes: nobody joins")
+
+# ---- retracting a posted chapter ----
+g, s, node = open_round()
+node["message_id"] = 123; story.cast_vote(node, 5, "A", at(10, 13)); pay(node, 5); pay(node, 6)
+removed = story.retract_round(g)
+ok(removed is node and removed["message_id"] == 123 and s["nodes"] == {} and s["current_node"] is None and story.path_nodes(s) == [] and s["paid_carry"] == {"1": [5, 6]} and g["next_draft"] is None, "round 1 retracted: %r" % s["current_node"])
+ok(story.due_step(g, at(10, 13)) == "generate", "after round 1 is retracted, chapter 1 is written anew")
+draft(g, s)
+ok(g["next_draft"]["id"] == "n2" and g["next_draft"]["round"] == 1 and g["next_draft"]["parent"] is None, "the new chapter 1 has a new id")
+g = json.loads(json.dumps(g)); s = g["season"]
+new = story.post_draft(g, at(11, 12))
+ok(new["paid"] == [5, 6] and s["paid_carry"] == {} and new["votes"] == {} and not pay(new, 5, at(11, 13)) and pay(new, 7, at(11, 13)), "the replacement keeps who was paid, the votes are gone: %r" % new["paid"])
+story.close_round(new, at(11, 22)); story.set_chosen(new, "s"); draft(g, s); story.resolve_round(new)
+ok(story.post_draft(g, at(12, 12))["paid"] == [], "the carry is used once: the next round pays anew")
+
+def round_two(phase):
+    """A season at round 2, its round in `phase`."""
+    g, s, first = open_round()
+    story.cast_vote(first, 5, "B", at(10, 13)); story.close_round(first, at(10, 22)); story.set_chosen(first, "s")
+    draft(g, s); story.resolve_round(first)
+    second = story.post_draft(g, at(11, 12)); pay(second, 8, at(11, 13)); story.cast_vote(second, 8, "A", at(11, 13))
+    if phase != "open":
+        story.close_round(second, at(11, 22)); story.set_chosen(second, "s"); draft(g, s)
+    if phase == "resolved":
+        story.resolve_round(second)
+    return g, s, first, second
+for phase in ("open", "closed", "resolved"):
+    g, s, first, second = round_two(phase)
+    removed = story.retract_round(g)
+    ok(removed is second and "n2" not in s["nodes"] and s["current_node"] == "n1" and [n["id"] for n in story.path_nodes(s)] == ["n1"] and first["phase"] == "closed" and first["chosen"] == "B" and first["chosen_by"] == "vote" and g["next_draft"] is None and s["paid_carry"] == {"2": [8]}, "round 2 retracted while %s" % phase)
+    ok(story.due_step(g, at(11, 22, 5)) == "generate", "after round 2 is retracted (%s), chapter 2 is written anew: %r" % (phase, story.due_step(g, at(11, 22, 5))))
+    draft(g, s)
+    ok(g["next_draft"]["round"] == 2 and g["next_draft"]["parent"] == "n1" and g["next_draft"]["id"] not in ("n1", "n2"), "the new chapter 2 follows round 1 with a new id (%s)" % phase)
+g, s, first, second = round_two("open"); story.pause(s, "mod")
+ok(story.retract_round(g) is second and s["status"] == "paused" and s["current_node"] == "n1", "a paused season's chapter can be retracted")
+g, s, first, second = round_two("open"); story.finish_season(g, at(11, 14)); before = copy.deepcopy(g)
+ok(story.retract_round(g) is None and g == before, "nothing is retracted from a finished season")
+g, s = fresh(); draft(g, s, final=True); story.post_draft(g, at(10, 12)); before = copy.deepcopy(g)
+ok(story.retract_round(g) is None and g == before, "the ending is not retracted")
+g, s = fresh(); draft(g, s); before = copy.deepcopy(g)
+ok(story.retract_round(g) is None and g == before and story.retract_round(story.guild_story({}, 2)) is None, "nothing posted, or no season: nothing to retract")
+g, s = setup_season()
+ok(story.retract_round(g) is None, "a season in setup has nothing to retract")
+# what the retracted round did to the cast is taken back
+g, s, first, second = round_two("closed")
+story.add_cast(s, 1, "Rin", 1); story.add_cast(s, 2, "Max", 1); story.add_cast(s, 3, "Kai", 2)
+story.leave_cast(s, 2, 1)                                  # leaves in chapter 2, the one taken back
+story.leave_cast(s, 1, 2)                                  # taken out while round 2 was current
+story.add_cast(s, 4, "Ida", 3)                             # joined through round 2's vote
+story.add_cast(s, 5, "Ole", 3); story.leave_cast(s, 5, 2)  # joined, then taken out
+ok(s["cast"]["1"]["left"] == 3 and story.cast_view(s, 2)[1] == [(2, "Max", "Rolle 1")], "before: Rin would leave in chapter 3")
+story.retract_round(g)
+ok(s["cast"]["1"]["left"] == 2 and s["cast"]["2"]["left"] == 2 and s["cast"]["3"]["left"] is None and s["cast"]["3"]["since"] == 2, "round 2 retracted: who was taken out while it was current leaves in the new chapter 2; earlier comings and goings stay: %r" % s["cast"])
+ok("4" not in s["cast"] and "5" not in s["cast"], "who joined through round 2's vote is out of the cast, also if taken out since: that vote is void")
+playing, leaving = story.cast_view(s, 2)
+ok(playing == [(3, "Kai", "Rolle 2")] and sorted(leaving) == [(1, "Rin", "Rolle 0"), (2, "Max", "Rolle 1")], "the new chapter 2 writes both out: %r" % (story.cast_view(s, 2),))
+g, s, node = open_round()
+story.add_cast(s, 1, "Rin", 1); story.add_cast(s, 2, "Max", 1)
+story.leave_cast(s, 2, 1)
+story.close_round(node, at(10, 22)); story.add_cast(s, 3, "Kai", 2)
+story.retract_round(g)
+ok(list(s["cast"]) == ["1"] and s["cast"]["1"]["left"] is None and story.cast_view(s, 1) == ([(1, "Rin", "Rolle 0")], []), "round 1 retracted: the initial cast stays; who left during it was never in the cast, as before the first chapter; who joined through it is gone: %r" % s["cast"])
+
+# ---- proposals that name someone who is out by now ----
+g, s, node = open_round()
+for uid, text in ((1, "Rin um Hilfe bitten"), (2, "Rins Hut nehmen"), (3, "Den Wirt fragen"), (4, "Rin rufen"), (5, "Rin suchen")):
+    story.submit_proposal(node, uid, text, at(10, 13))
+judge(node, 1, True); judge(node, 2, True); judge(node, 3, True); judge(node, 5, False)
+ok(story.drop_named_proposals(node, ["Rin"]) == 2 and sorted(node["proposals"]) == ["3", "4", "5"] and story.drop_named_proposals(node, ["Rin"]) == 0, "approved proposals naming someone out are dropped, genitive too; unjudged and refused ones stay: %r" % node["proposals"])
+ok(story.draw_proposal(node, "s") == {"by": 3, "text": "Den Wirt fragen"}, "the clean one is drawn")
+
+# ---- Economy.grant ----
+from cogs import economy
+economy.ECONOMY_FILE = os.path.join(TMP, "economy_test.json")
+bank = economy.Economy(NS())
+ok(bank.data == {} and bank.grant(1, 5, 20, "story vote") and bank.data == {"1": {"5": {"balance": 20, "last_payday": 0.0}}} and json.load(open(economy.ECONOMY_FILE)) == bank.data, "grant pays and saves: %r" % bank.data)
+ok(bank.grant(1, 5, 5, "story vote") and bank.data["1"]["5"]["balance"] == 25, "grant adds to the balance")
+saved, before = open(economy.ECONOMY_FILE).read(), copy.deepcopy(bank.data)
+ok(not any(bank.grant(1, uid, amount, "x") for uid in (5, 6) for amount in (0, -5, True, 2.5, "10", None)) and bank.data == before and open(economy.ECONOMY_FILE).read() == saved, "no grant for a zero, negative or non-int amount, no account created")
+ok(economy.Economy(NS()).data == before, "granted bits are loaded again")
 
 print("story run:", "OK" if not fails else f"{fails} FAILED")
 sys.exit(1 if fails else 0)

@@ -1,11 +1,12 @@
 """Story game: the server plays one story together, Kurisu narrates. One
 chapter per day, members vote on how it goes on. Design: docs/story-design.md.
 
-This file so far holds the rules of the game as pure functions over the stored
-data (schedule, votes, proposals, cast, chapter acceptance), the requests to
-the model (bible, chapter, proposal check) with what they are given about the
-cast, and the cog that gathers that material and writes a chapter. Commands,
-buttons and the timer build on them; until then the cog is not loaded."""
+This file holds all of it: the rules of the game as pure functions over the
+stored data (schedule, votes, proposals, cast, chapter acceptance), the
+requests to the model (bible, chapter, proposal check) with what they are
+given about the cast, the messages and vote buttons, and the cog that gathers
+that material, writes a chapter, runs the rounds on a timer and carries the
+/story commands for members and mods."""
 import asyncio
 import json
 import logging
@@ -16,15 +17,18 @@ import sqlite3
 import time
 import unicodedata
 from datetime import datetime, time as clock, timedelta, timezone
-from typing import Literal, NamedTuple
+from typing import Literal, NamedTuple, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import discord
 import pydantic
-from discord.ext import commands
+from discord import app_commands
+from discord.ext import commands, tasks
 
 from . import llm
-from .management import _toggle_membership, cog_enabled
+from .management import (
+    _toggle_membership, cog_enabled, common_error_reply, has_permissions_or_owner, reply_ephemeral_aware,
+)
 from .storage import backfill_defaults, data_path, load_json, save_json_atomic
 
 logger = logging.getLogger(__name__)
@@ -129,6 +133,7 @@ def new_season(guild_data: dict, *, rounds: int = ROUNDS_DEFAULT, tone: str | No
         "nodes": {},
         "gen_failures": 0,
         "retry_at": 0,
+        "paid_carry": {},
     }
     guild_data["season"] = season
     guild_data["next_draft"] = None
@@ -186,6 +191,19 @@ def can_post(now: float, *, last_day: str | None, final: bool = False, tz=STORY_
     if local.time() < POST_TIME:
         return False
     return final or _voting_close(now, tz) is not None
+
+
+def next_post_at(now: float, *, last_day: str | None, final: bool = False, tz=STORY_TZ) -> float:
+    """When can_post next allows a chapter: `now` if it does already, else
+    POST_TIME of the first day that does. What members are told; whether
+    the chapter is written by then is another matter."""
+    if can_post(now, last_day=last_day, final=final, tz=tz):
+        return now
+    local = _local(now, tz)
+    day = local.date() if local.time() < POST_TIME else local.date() + timedelta(days=1)
+    if last_day is not None:
+        day = max(day, datetime.fromisoformat(last_day).date() + timedelta(days=1))
+    return _at(day, POST_TIME, tz)
 
 
 def round_times(now: float, tz=STORY_TZ) -> dict:
@@ -405,8 +423,8 @@ def _carried(season: dict, blocked_names=()) -> tuple[dict, str | None]:
     parent = current_node(season)
     if parent is None:
         return empty_state(), None
-    risk = next((o["risk"] for o in parent["options"] if o["key"] == parent["chosen"]), None)
-    return scrub_state(parent["state"], blocked_names), risk
+    chosen = chosen_option(parent)
+    return scrub_state(parent["state"], blocked_names), None if chosen is None else chosen["risk"]
 
 
 def make_draft(season: dict, accepted: dict, *, served_by: str | None = None, blocked_names=()) -> dict:
@@ -430,17 +448,23 @@ def make_draft(season: dict, accepted: dict, *, served_by: str | None = None, bl
         "proposals": {}, "proposal": None, "proposal_done": False,
         "votes": {}, "paid": [], "tally": None, "voters": None,
         "chosen": None, "chosen_by": None,
-        "message_id": None,
+        # The chapter's message and the channel it went to, the one that
+        # announced the round's result and its channel (the story channel
+        # can change in between), and whether the chapter's message must be
+        # drawn anew.
+        "message_id": None, "channel_id": None, "result_id": None, "result_channel_id": None, "resync": False,
     }
 
 
 def post_draft(guild_data: dict, now: float, tz=STORY_TZ) -> dict:
     """Makes next_draft the current chapter and opens its vote. The ending
-    has no vote: it is resolved at once."""
+    has no vote: it is resolved at once. A chapter that replaces a
+    retracted one takes over who was paid in that round (retract_round)."""
     season, node = guild_data["season"], guild_data["next_draft"]
     node.update(round_times(now, tz))
     if node["options"]:
         node["phase"] = "open"
+        node["paid"] = season["paid_carry"].pop(str(node["round"]), None) or node["paid"]
     else:
         node.update(phase="resolved", proposal_done=True, closes_at=now, closed_at=now)
     season["nodes"][node["id"]] = node
@@ -503,6 +527,11 @@ def tally(node: dict) -> dict:
         if key in counts:
             counts[key] += 1
     return counts
+
+
+def chosen_option(node: dict) -> dict | None:
+    """The option the round chose, or None while it is undecided."""
+    return next((o for o in node["options"] if o["key"] == node["chosen"]), None)
 
 
 def choose(node: dict, seed: str) -> tuple[str, str]:
@@ -600,6 +629,43 @@ def finish_season(guild_data: dict, now: float) -> None:
     reduce_votes(season)
 
 
+def retract_round(guild_data: dict) -> dict | None:
+    """A mod takes back the chapter that is posted, in whatever phase its
+    round is: the removed node (its message is the caller's to delete), or
+    None if there is none, it is the ending, or the season is neither
+    running nor paused. The round before is closed
+    again with its choice kept, so the chapter is written anew; one written
+    on top of the retracted chapter is dropped. The votes go, but who was
+    paid is carried to the replacement, so the round does not pay twice.
+    What the round did to the cast is taken back too: whoever was taken out
+    while it was current leaves in the replacement instead (or, when the
+    first chapter is taken back, was never in the cast, as take_out has it
+    before the first chapter), and whoever joined through its vote never
+    played (that vote is void, and the character never appeared, also if
+    they were taken out since)."""
+    season = guild_data.get("season")
+    if not season or season["status"] not in ("running", "paused"):
+        return None
+    node = current_node(season)
+    if node is None or not node["options"]:
+        return None
+    after, first = node["round"] + 1, node["parent"] is None
+    for uid, entry in list(season["cast"].items()):
+        if entry["since"] == after or (first and entry["left"] == after):
+            del season["cast"][uid]
+        elif entry["left"] == after:
+            entry["left"] = node["round"]
+    del season["nodes"][node["id"]]
+    season["current_node"] = node["parent"]
+    parent = current_node(season)
+    if parent is not None:
+        parent["phase"] = "closed"
+    # Per round: a mod may take back two chapters in a row.
+    season["paid_carry"][str(node["round"])] = list(node["paid"] or [])
+    guild_data["next_draft"] = None
+    return node
+
+
 # --- Proposals -------------------------------------------------------------------
 
 _PROPOSAL_MARKUP = re.compile(r"[*_~`|>#\[\]\\]")
@@ -631,7 +697,7 @@ def clean_proposal(text: str) -> str:
 
 def _clip_title(text: str) -> str:
     """A proposal as an option's title: a button label has little room."""
-    return text if len(text) <= OPTION_TITLE_MAX else text[:OPTION_TITLE_MAX - 1].rstrip() + "…"
+    return _clip(text, OPTION_TITLE_MAX)
 
 
 def submit_proposal(node: dict, user_id: int, text: str, now: float) -> str:
@@ -664,6 +730,19 @@ def withdraw_proposal(node: dict, user_id: int) -> None:
     """Forgets a proposal whose check failed to run, so the member can
     send it again."""
     node["proposals"].pop(str(user_id), None)
+
+
+def drop_named_proposals(node: dict, blocked_names) -> int:
+    """Drops approved proposals that by now name someone who must not
+    appear (opted out or taken out since the check): how many. Called
+    before draw_proposal, which ignores the others anyway."""
+    named = [
+        uid for uid, entry in node["proposals"].items()
+        if entry["ok"] is True and name_hits(entry["text"], blocked_names)
+    ]
+    for uid in named:
+        del node["proposals"][uid]
+    return len(named)
 
 
 def draw_proposal(node: dict, seed: str) -> dict | None:
@@ -744,6 +823,40 @@ def add_cast(season: dict, user_id: int, name: str, round_no: int) -> bool:
         return False
     cast[str(user_id)] = {"name": name, "role": role, "since": round_no, "left": None}
     return True
+
+
+def begin_season(guild_data: dict, members, *, active=(), excluded=(), names: dict, seed: str) -> list | None:
+    """Starts a season whose bible is set: picks the cast (pick_cast; who
+    has no name in `names` is left out), each in round 1 with a role of
+    the bible, and sets it running. The ids added, which may be none: an
+    empty cast fills up as members vote. None, and no change, unless the
+    season is in "setup" and has a bible."""
+    season = guild_data.get("season")
+    if not season or season["status"] != "setup" or not season["bible"]:
+        return None
+    added = [
+        uid for uid in pick_cast(members, active=active, excluded=excluded, seed=seed)
+        if uid in names and add_cast(season, uid, names[uid], 1)
+    ]
+    season["status"], season["pause_reason"] = "running", None
+    return added
+
+
+def join_cast(season: dict, node: dict, eligible: dict) -> list:
+    """Moving up when a round closes: who voted in `node` joins the cast
+    from the next round on, in the order of their first vote, until
+    add_cast refuses (cast full, no role left). `eligible` is {user id:
+    name} of who may join; whoever is or was in the cast is passed over.
+    The ids added."""
+    added = []
+    for key in node["votes"] or ():
+        uid = int(key)
+        if uid not in eligible or key in season["cast"]:
+            continue
+        if not add_cast(season, uid, eligible[uid], node["round"] + 1):
+            break
+        added.append(uid)
+    return added
 
 
 def leave_cast(season: dict, user_id: int, round_no: int) -> bool:
@@ -1200,6 +1313,10 @@ ACTIVE_DAYS = 14
 STATS_DB = os.environ.get("STATS_DB_PATH") or data_path("stats.db")
 # Read only, and only while the chat cog is not loaded, for who opted out there.
 CHAT_MEMORY_FILE = data_path("chat_memory.json")
+# Read only: verification's target role (who may vote) and moderation's
+# mod-log channel (where a pause is reported).
+VERIFICATION_FILE = data_path("verification.json")
+MODLOG_FILE = data_path("mod_log.json")
 
 _MESSAGE_TYPES = (discord.MessageType.default, discord.MessageType.reply)
 _ABOUT_MEMBER = re.compile(r'<about_member name="([^"\n]*)">\n(.*?)\n</about_member>', re.DOTALL)
@@ -1365,6 +1482,236 @@ def _member_names(member) -> list:
     return [name for name in names if isinstance(name, str) and name]
 
 
+def _cast_name(member) -> str:
+    """The name a member plays under: their display name on one line. A
+    name that is a link or a mention is not taken, since the bot would post
+    it: then the account name, or "" (such a member does not play)."""
+    for raw in (member.display_name, member.name):
+        name = _one_line(raw)
+        if name and not _MENTION.search(name) and not _LINK.search(name):
+            return name
+    return ""
+
+
+# --- Messages and buttons ----------------------------------------------------------
+
+STORY_COLOUR = discord.Colour(0x7A5CA8)
+BUTTON_LABEL_MAX = 80
+PROPOSAL_MARK = "Vorschlag aus der Runde"
+PAUSE_LINE = "Die Geschichte macht eine Pause."
+# In place of an option's title and text that must not be shown (option_hidden).
+OPTION_HIDDEN = "ausgeblendet"
+OPTION_HIDDEN_TEXT = "Diese Option wird nicht mehr angezeigt."
+VOTE_UNAVAILABLE = "Das Story-Spiel ist gerade nicht verfügbar."
+NOT_VERIFIED = "Abstimmen dürfen nur verifizierte Mitglieder."
+NO_SEASON = "Gerade läuft keine Staffel."
+NOT_RUNNING = "Es läuft keine Staffel."
+# What a mod is told to do about a story channel that can't be used.
+CHANNEL_REMEDY = "Erst einen Kanal mit `/story kanal set` setzen."
+
+_CHOSEN_HOW = {
+    "vote": "Die meisten Stimmen haben entschieden.",
+    "tie": "Gleichstand, das Los entschied.",
+    "narrator": "Niemand hat abgestimmt, die Erzählerin wählte.",
+}
+_PAUSE_REASONS = {
+    "no_votes": "Zwei Runden in Folge hat niemand abgestimmt.",
+    "api": "Die Anfragen an das Modell sind wiederholt fehlgeschlagen.",
+    "error": "Unterwegs ist ein interner Fehler aufgetreten.",
+    "channel": f"Der Story-Kanal fehlt, oder mir fehlen dort Rechte. {CHANNEL_REMEDY}",
+    "mod": "Ein Mod hat sie angehalten.",
+}
+# What goes to the model for each cast member, as members are told it.
+API_MATERIAL = (
+    "der Name, die Notizen, die Kurisu über das Mitglied führt, einige neuere Nachrichten "
+    "aus öffentlichen Kanälen und Aktivitätszahlen"
+)
+API_NOTE = f"Für jede Figur der Besetzung geht an die Anthropic-API: {API_MATERIAL}."
+EMBED_TEXT_MAX = 4000  # an embed description holds 4096
+# What the bot needs in the story channel, with the names Discord shows mods.
+_CHANNEL_PERMS = (
+    ("view_channel", "Kanal ansehen"), ("send_messages", "Nachrichten senden"),
+    ("embed_links", "Links einbetten"), ("read_message_history", "Nachrichtenverlauf anzeigen"),
+)
+
+
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
+def option_hidden(option: dict, blocked_names=()) -> bool:
+    """Whether a new message must leave out an option's title and text:
+    they name someone in `blocked_names` (who opted out or left since the
+    option was written or drawn). None stands for not knowing who that is:
+    then option D, a member's text, is left out, and the model's options,
+    checked when the chapter was written, are shown."""
+    if blocked_names is None:
+        return option["key"] == PROPOSAL_KEY
+    return bool(name_hits(option["title"], blocked_names) or name_hits(option["text"], blocked_names))
+
+
+def _option_title(option: dict, blocked_names=(), *, hidden: bool | None = None) -> str:
+    """An option as a label: its key and title, or a placeholder for the
+    title. `hidden`: option_hidden's answer, where the caller has it already."""
+    if hidden is None:
+        hidden = option_hidden(option, blocked_names)
+    return f"{option['key']} · {OPTION_HIDDEN if hidden else option['title']}"
+
+
+def _clock(ts: float, day_of: float, tz=STORY_TZ) -> str:
+    """A deadline as HH:MM, with the date when it is not on the day of
+    `day_of`: extend_deadline can move a round's close to the next day."""
+    local = _local(ts, tz)
+    return local.strftime("%H:%M") if local.date() == _local(day_of, tz).date() else local.strftime("%d.%m. %H:%M")
+
+
+def chapter_embed(season: dict, node: dict, tz=STORY_TZ, blocked_names=()) -> discord.Embed:
+    """A posted chapter as its message: the text, the options as fields
+    (without their risk, which only steers the tension) and the deadlines
+    in the footer. The ending has no options and no footer. An option that
+    names someone in `blocked_names` shows a placeholder (option_hidden)."""
+    final = not node["options"]
+    title = f"Kapitel {node['round']} · Das Ende" if final else f"Kapitel {node['round']}"
+    embed = discord.Embed(title=title, description=node["chapter"], colour=STORY_COLOUR)
+    for option in node["options"]:
+        hidden = option_hidden(option, blocked_names)
+        if hidden:
+            text = OPTION_HIDDEN_TEXT
+        elif option["key"] == PROPOSAL_KEY:
+            text = f"{PROPOSAL_MARK}: {option['text']}"
+        else:
+            text = option["text"]
+        embed.add_field(name=_option_title(option, hidden=hidden), value=text, inline=False)
+    if final:
+        return embed
+    if node["phase"] == "open":
+        parts = [f"Abstimmung bis {_clock(node['closes_at'], node['opens_at'], tz)}"]
+        # A round posted after PROPOSAL_TIME has no window, though it is
+        # only marked done on the next tick.
+        if PROPOSALS_ENABLED and not node["proposal_done"] and node["proposal_at"] > node["opens_at"]:
+            parts.append(f"Vorschläge mit /story vorschlag bis {_clock(node['proposal_at'], node['opens_at'], tz)}")
+        embed.set_footer(text=" · ".join(parts))
+    else:
+        embed.set_footer(text="Abstimmung geschlossen")
+    return embed
+
+
+def _count(n: int, one: str, many: str) -> str:
+    return f"1 {one}" if n == 1 else f"{n} {many}"
+
+
+def result_embed(node: dict, blocked_names=()) -> discord.Embed:
+    """A decided round as its message: the votes per option, the option
+    chosen and how it was chosen. An option that names someone in
+    `blocked_names` shows a placeholder (option_hidden)."""
+    counts = tally(node)
+    lines = [f"{_option_title(o, blocked_names)}: {_count(counts.get(o['key'], 0), 'Stimme', 'Stimmen')}" for o in node["options"]]
+    chosen = chosen_option(node)
+    lines += ["", f"Gewählt: {_option_title(chosen, blocked_names)}" if chosen else f"Gewählt: {node['chosen']}"]
+    if node["chosen_by"] in _CHOSEN_HOW:
+        lines.append(_CHOSEN_HOW[node["chosen_by"]])
+    return discord.Embed(title=f"Ergebnis von Kapitel {node['round']}", description="\n".join(lines), colour=STORY_COLOUR)
+
+
+def pause_why(reason: str | None) -> str:
+    """Why a season pauses, in one sentence."""
+    if reason and reason.startswith("chapter_"):
+        return f"Das Kapitel ist zweimal durch die Prüfung gefallen (Grund: {reason[len('chapter_'):]})."
+    return _PAUSE_REASONS.get(reason, f"Grund: {reason}.")
+
+
+def pause_notice(reason: str | None) -> str:
+    """What the mods are told when a season pauses with `reason`."""
+    return f"Die Story pausiert. {pause_why(reason)} Mit `/story weiter` geht es weiter."
+
+
+def _hhmm(at: clock) -> str:
+    return at.strftime("%H:%M")
+
+
+def jump_link(guild_id: int, channel_id: int, message_id: int) -> str:
+    return f"https://discord.com/channels/{guild_id}/{channel_id}/{message_id}"
+
+
+def bible_embeds(season: dict) -> list:
+    """A season's bible for the mods as two embeds, each for a message of
+    its own: Discord counts its 6000 characters over all embeds of one
+    message, and a bible can be longer."""
+    bible = season["bible"]
+    first = [f"**Ausgangslage**\n{bible['premise']}", f"**Ton**\n{bible['tone']}"]
+    if season.get("tone"):
+        first.append(f"**Tonwunsch**\n{season['tone']}")
+    first.append(f"**Geplantes Ende**\n{bible['ending']}")
+    beats = "\n".join(f"{i}. {beat}" for i, beat in enumerate(bible["beats"], 1))
+    roles = "\n".join(f"- {role}" for role in bible["roles"])
+    title = f"Bibel für Staffel {season['id']}"
+    return [
+        discord.Embed(title=title, description=_clip("\n\n".join(first), EMBED_TEXT_MAX), colour=STORY_COLOUR),
+        discord.Embed(
+            title=f"{title}: Wendepunkte und Rollen", colour=STORY_COLOUR,
+            description=_clip(f"**Wendepunkte**\n{beats}\n\n**Rollen**\n{roles}", EMBED_TEXT_MAX),
+        ),
+    ]
+
+
+# The answer to /story vorschlag per outcome of check_proposal; "refused"
+# gets the check's reason after it.
+_PROPOSAL_REPLIES = {
+    "ok": f"Dein Vorschlag ist angenommen. Um {_hhmm(PROPOSAL_TIME)} wird einer der angenommenen Vorschläge als Option D gezogen.",
+    "empty": "Der Vorschlag ist leer.",
+    "long": f"Der Vorschlag ist zu lang: höchstens {PROPOSAL_MAX_CHARS} Zeichen.",
+    "mention": "Erwähnungen sind im Vorschlag nicht erlaubt.",
+    "link": "Links sind im Vorschlag nicht erlaubt.",
+    "markup": "Formatierungszeichen wie Sternchen, Unterstriche, Rauten oder eckige Klammern sind im Vorschlag nicht erlaubt.",
+    "names": "Der Vorschlag nennt jemanden, der in der Geschichte nicht vorkommen darf.",
+    "closed": "Gerade nimmt keine Runde Vorschläge an.",
+    "twice": "Du hast in dieser Runde schon einen Vorschlag eingereicht. Einer pro Runde.",
+    "unavailable": "Die Prüfung geht gerade nicht. Versuch es gleich noch einmal.",
+    "late": "Die Prüfung kam zu spät: Das Vorschlagsfenster ist inzwischen zu.",
+    "refused": "Der Vorschlag wurde abgelehnt.",
+}
+
+
+class VoteButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"story:(?P<guild>\d+):(?P<season>\d+):(?P<node>n\d+):(?P<key>[A-D])",
+):
+    """A vote button that outlives restarts and `.cog reload story`: the
+    custom id carries the round, and a click finds the cog when it happens
+    (it holds no reference to one, which a reload would leave stale)."""
+
+    def __init__(self, guild_id: int, season_id: int, node_id: str, key: str, label: str | None = None):
+        super().__init__(discord.ui.Button(
+            label=_clip(label or key, BUTTON_LABEL_MAX), style=discord.ButtonStyle.secondary,
+            custom_id=f"story:{guild_id}:{season_id}:{node_id}:{key}",
+        ))
+        self.guild_id, self.season_id, self.node_id, self.key = guild_id, season_id, node_id, key
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match, /):
+        return cls(int(match["guild"]), int(match["season"]), match["node"], match["key"], getattr(item, "label", None))
+
+    async def callback(self, interaction):
+        cog = interaction.client.get_cog("Story")
+        if cog is None:
+            await interaction.response.send_message(VOTE_UNAVAILABLE, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+            return
+        await cog.vote(interaction, self.season_id, self.node_id, self.key)
+
+
+def round_view(guild_id: int, season: dict, node: dict, blocked_names=()) -> discord.ui.View | None:
+    """One button per option while the round is open, else None (a closed
+    round's message has no buttons). Built anew for every send and edit. An
+    option that names someone in `blocked_names` is labelled with a
+    placeholder (option_hidden); its vote counts all the same."""
+    if node["phase"] != "open":
+        return None
+    view = discord.ui.View(timeout=None)
+    for option in node["options"]:
+        view.add_item(VoteButton(guild_id, season["id"], node["id"], option["key"], _option_title(option, blocked_names)))
+    return view
+
+
 # --- Cog -------------------------------------------------------------------------
 
 class Story(commands.Cog):
@@ -1373,10 +1720,26 @@ class Story(commands.Cog):
         self.data = load_json(STORY_FILE)
         self.persona = load_persona()
         self._writing = set()  # guild ids with a chapter request under way
+        # guild id -> the timer's chapter task while it runs; cancelled on
+        # unload, or a reload would start a second paid request.
+        self._tasks: dict[int, asyncio.Task] = {}
+        # guild id -> held by a timer step or a mod command while it changes
+        # the season and sends or edits, so the two never interleave.
+        self._locks: dict[int, asyncio.Lock] = {}
         self._unloaded = False
+
+    async def cog_load(self):
+        self.bot.add_dynamic_items(VoteButton)
+        # Started here, not in __init__: a loop needs the running event loop.
+        if not self._timer.is_running():
+            self._timer.start()
 
     async def cog_unload(self):
         self._unloaded = True
+        self._timer.cancel()
+        self.bot.remove_dynamic_items(VoteButton)
+        for task in list(self._tasks.values()):
+            task.cancel()
 
     def _save(self):
         # Once unloaded (`.cog reload story`) this instance's data is stale:
@@ -1389,6 +1752,12 @@ class Story(commands.Cog):
 
     def _guild(self, guild_id) -> dict:
         return guild_story(self.data, guild_id)
+
+    def _lock(self, guild_id: int) -> asyncio.Lock:
+        """The guild's lock. Not reentrant: what holds it must not call
+        anything that takes it again, and nothing holds it across a model
+        request."""
+        return self._locks.setdefault(guild_id, asyncio.Lock())
 
     async def cog_check(self, ctx):
         return ctx.guild is None or cog_enabled(self.bot, ctx.guild.id, "story")
@@ -1424,6 +1793,15 @@ class Story(commands.Cog):
         memory = load_json(CHAT_MEMORY_FILE).get(str(guild.id))
         return memory if isinstance(memory, dict) else {}
 
+    def _excluded(self, guild, guild_data: dict) -> set | None:
+        """excluded_ids with chat's opt-outs, or None (logged) while who
+        opted out can't be told; what follows from that is the caller's."""
+        try:
+            return excluded_ids(guild_data, self._chat_optout(guild))
+        except Exception as e:
+            logger.error("Story: could not find who opted out in guild %s (%s)", guild.id, type(e).__name__)
+            return None
+
     def _hidden(self, guild, guild_data: dict, round_no: int) -> "Hidden":
         """Who must not appear in the chapter of `round_no`, with every name
         known for them right now."""
@@ -1434,6 +1812,27 @@ class Story(commands.Cog):
             member = guild.get_member(uid)
             known[uid] = [*(_member_names(member) if member is not None else ()), *chat_out.get(uid, ())]
         return Hidden(excluded, *hidden_members(guild_data, excluded, known, round_no))
+
+    def _proposal_blocked(self, guild, guild_data: dict, round_no: int) -> list:
+        """The names a proposal in the round of `round_no` must not contain:
+        every name of whoever is hidden. Whoever leaves must not be named in
+        an option either; a name that someone playing carries too is
+        nobody's to forbid. Raises like _hidden when who opted out can't be
+        told."""
+        hidden = self._hidden(guild, guild_data, round_no)
+        playing = playing_names(guild_data, hidden.excluded)
+        return [name for name in hidden.names if not shared_name(name, playing)]
+
+    def _shown_blocked(self, guild, guild_data: dict, node: dict) -> list | None:
+        """The names an option of `node` must not show in a message sent or
+        drawn now (option_hidden): those its chapter would be refused for,
+        so whoever the chapter writes out may still be named by its options.
+        None while who opted out can't be told, which hides option D."""
+        try:
+            return self._hidden(guild, guild_data, node["round"]).refused
+        except Exception as e:
+            logger.error("Story: could not find who is hidden in guild %s (%s); option D is not shown", guild.id, type(e).__name__)
+            return None
 
     def _chat_reads(self, guild):
         """The chat cog if its memory may be read for this guild, else None."""
@@ -1452,7 +1851,8 @@ class Story(commands.Cog):
             logger.warning("Story: could not load chat notes for guild %s", guild.id, exc_info=True)
             return ""
 
-    def _public_channel(self, guild, channel, story_channel_id) -> bool:
+    @staticmethod
+    def _public_channel(guild, channel, story_channel_id) -> bool:
         """Whether a channel's name may be told: a text channel everyone can
         see, not age-restricted, and not the story's own."""
         if channel is None or getattr(channel, "type", None) is not discord.ChannelType.text:
@@ -1580,12 +1980,13 @@ class Story(commands.Cog):
             # Not knowing who opted out, an unreadable database, a bug: all
             # booked like a failed request, so the timer does not come back
             # every minute. No traceback: it could quote members' text.
-            failed = e.reason if isinstance(e, llm.LLMUnavailable) else type(e).__name__
+            unavailable = isinstance(e, llm.LLMUnavailable)
+            failed = e.reason if unavailable else type(e).__name__
             if self._guild(guild.id).get("season") is not season or season["status"] != "running":
                 # A mod paused or ended the season meanwhile: that stands.
                 logger.warning("Story: writing a chapter failed in guild %s (%s), the season has moved on", guild.id, failed)
                 return "stale"
-            paused = generation_failed(season, time.time(), "api" if isinstance(e, llm.LLMUnavailable) else "error")
+            paused = generation_failed(season, time.time(), "api" if unavailable else "error")
             self._save()
             logger.error("Story: writing a chapter failed in guild %s (%s)%s", guild.id, failed, ", season paused" if paused else "")
             return "paused" if paused else "retry"
@@ -1658,16 +2059,14 @@ class Story(commands.Cog):
         node = votable_node(guild_data, time.time())
         if node is None:
             return "closed", ""
+        season = guild_data["season"]
         text = clean_proposal(text)
         try:
-            hidden = self._hidden(guild, guild_data, node["round"])
+            blocked = self._proposal_blocked(guild, guild_data, node["round"])
         except Exception:
             logger.error("Story: could not find who is hidden in guild %s; proposal not taken", guild.id, exc_info=True)
             return "unavailable", ""
-        # Whoever leaves must not be named in an option either; a name that
-        # someone playing carries too is nobody's to forbid.
-        playing = playing_names(guild_data, hidden.excluded)
-        error = proposal_error(text, [name for name in hidden.names if not shared_name(name, playing)])
+        error = proposal_error(text, blocked)
         if error is not None:
             return error, ""
         outcome = submit_proposal(node, user_id, text, time.time())
@@ -1680,6 +2079,10 @@ class Story(commands.Cog):
             withdraw_proposal(node, user_id)
             self._save()
             return "unavailable", ""
+        if not self._same(guild, season, node):
+            # A mod took the chapter back or ended the season meanwhile: the
+            # round the proposal was for is gone.
+            return "late", ""
         approved = getattr(verdict, "ok", None) is True
         kept = judge_proposal(node, user_id, approved, time.time())
         self._save()
@@ -1691,6 +2094,1136 @@ class Story(commands.Cog):
         reason = _one_line(_WHOLE_MENTION.sub("", reason if isinstance(reason, str) else ""))
         # The reason is the model's answer to a member's text: no link in it is shown.
         return "refused", "" if _LINK.search(reason) else reason[:PROPOSAL_REASON_CHARS]
+
+    # --- Channels and messages -------------------------------------------------
+
+    @staticmethod
+    def _story_channel(guild, guild_data: dict):
+        """The story channel as the guild has it, or None; whether it is
+        usable is _channel_problem's to say."""
+        channel_id = guild_data["channel_id"]
+        return guild.get_channel(channel_id) if channel_id else None
+
+    async def _delete_stray(self, guild, channel, message_id: int, what: str) -> None:
+        """Deletes a message sent while the season moved on, best effort: a
+        public post with live buttons must not stay behind."""
+        try:
+            await channel.get_partial_message(message_id).delete()
+            logger.info("Story: stray %s message %s deleted in guild %s", what, message_id, guild.id)
+        except discord.HTTPException as e:
+            logger.warning("Story: could not delete stray %s message %s in guild %s (HTTP %s)", what, message_id, guild.id, e.status)
+
+    @staticmethod
+    def _channel_problem(guild, channel) -> str | None:
+        """Why the story can't run in `channel`, for a mod to read, or None:
+        it must be a text channel where the bot sees, sends, embeds and
+        reads the history."""
+        if channel is None:
+            return "Der Story-Kanal ist nicht gesetzt oder existiert nicht mehr."
+        if not isinstance(channel, discord.TextChannel):
+            return "Der Story-Kanal muss ein Textkanal sein."
+        perms = channel.permissions_for(guild.me)
+        missing = [label for name, label in _CHANNEL_PERMS if not getattr(perms, name, False)]
+        if missing:
+            return "Mir fehlen im Story-Kanal Rechte: " + ", ".join(missing) + "."
+        return None
+
+    def _channel_refusal(self, guild, guild_data: dict) -> str | None:
+        """What a mod is told when a command needs the story channel and it
+        can't be used (_channel_problem, with the remedy), or None."""
+        problem = self._channel_problem(guild, self._story_channel(guild, guild_data))
+        return None if problem is None else f"{problem} {CHANNEL_REMEDY}"
+
+    def _same(self, guild, season: dict, node: dict | None) -> bool:
+        """Whether `season` is still the guild's season and `node` its
+        current chapter: a mod command may have run during an await."""
+        return self._guild(guild.id).get("season") is season and current_node(season) is node
+
+    @staticmethod
+    async def _send_text(channel, text: str) -> bool:
+        """Best effort: False if there is no channel to send to or Discord
+        refused."""
+        if not isinstance(channel, discord.abc.Messageable):
+            return False
+        try:
+            await channel.send(text, allowed_mentions=discord.AllowedMentions.none())
+            return True
+        except discord.HTTPException as e:
+            logger.warning("Story: could not send to channel %s (HTTP %s)", getattr(channel, "id", None), e.status)
+            return False
+
+    async def _post(self, guild, guild_data: dict, node: dict, what: str, label: str, content) -> tuple[int, int] | None:
+        """Sends a message about the current chapter `node` to the story
+        channel, without pings: `content(blocked)` gives what send takes,
+        with the names an option must not show (_shown_blocked). (message
+        id, channel id), or None if it was not sent, or the season moved on
+        during the send (the message is deleted then). `what` is the kind of
+        message, `label` names it in the log."""
+        season = guild_data["season"]
+        channel = self._story_channel(guild, guild_data)
+        if not isinstance(channel, discord.abc.Messageable):
+            return None
+        blocked = self._shown_blocked(guild, guild_data, node)
+        try:
+            message = await channel.send(**content(blocked), allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException as e:
+            logger.warning("Story: could not post %s in guild %s (HTTP %s)", label, guild.id, e.status)
+            return None
+        if not self._same(guild, season, node):
+            logger.info("Story: %s of guild %s was posted as message %s, but the season moved on", label, guild.id, message.id)
+            await self._delete_stray(guild, channel, message.id, what)
+            return None
+        return message.id, channel.id
+
+    async def _send_chapter(self, guild, guild_data: dict, node: dict) -> bool:
+        """Posts the current chapter `node` in the story channel, with its
+        buttons while the round is open, and stores the message id and its
+        channel (resync cleared). False if it was not sent, or the season
+        moved on during the send (the message is deleted then); the timer
+        tries again while the round is open."""
+        season = guild_data["season"]
+
+        def content(blocked):
+            return {
+                "embed": chapter_embed(season, node, blocked_names=blocked),
+                "view": round_view(guild.id, season, node, blocked_names=blocked),
+            }
+
+        posted = await self._post(guild, guild_data, node, "chapter", f"chapter {node['id']}", content)
+        if posted is None:
+            return False
+        node["message_id"], node["channel_id"] = posted
+        node["resync"] = False
+        self._save()
+        logger.info("Story: chapter %s posted in guild %s (message %s)", node["id"], guild.id, node["message_id"])
+        return True
+
+    async def _redraw(self, guild, guild_data: dict, node: dict) -> bool:
+        """Draws the chapter's message anew (embed and buttons, none once the
+        round is closed) and clears resync. A deleted message clears resync
+        too: the round goes on, /story status shows it. False if nothing was
+        drawn; resync stays then, unless the message is gone. The message is
+        edited where it was posted, whatever the story channel is now; a
+        channel that no longer exists counts as a message that is gone."""
+        season = guild_data["season"]
+        if node["message_id"] is None:
+            return False
+        channel = guild.get_channel(node["channel_id"])
+        gone = channel is None
+        if not gone:
+            if not isinstance(channel, discord.abc.Messageable):
+                return False
+            blocked = self._shown_blocked(guild, guild_data, node)
+            try:
+                await channel.get_partial_message(node["message_id"]).edit(
+                    embed=chapter_embed(season, node, blocked_names=blocked),
+                    view=round_view(guild.id, season, node, blocked_names=blocked),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except discord.NotFound:
+                gone = True
+            except discord.HTTPException as e:
+                logger.warning("Story: could not redraw chapter %s in guild %s (HTTP %s)", node["id"], guild.id, e.status)
+                return False
+        if gone:
+            if self._same(guild, season, node):
+                node["resync"] = False
+                self._save()
+            logger.info("Story: message %s of chapter %s is gone in guild %s (channel %s)", node["message_id"], node["id"], guild.id, node["channel_id"])
+            return False
+        if not self._same(guild, season, node):
+            return False
+        node["resync"] = False
+        self._save()
+        return True
+
+    async def _send_result(self, guild, guild_data: dict, node: dict) -> bool:
+        """Posts the decided round's result in the story channel and stores
+        the message id and its channel. False if it was not sent, or the
+        season moved on (the message is deleted then); the timer tries again
+        while the round is the current one."""
+        def content(blocked):
+            return {"embed": result_embed(node, blocked_names=blocked)}
+
+        posted = await self._post(guild, guild_data, node, "result", f"the result of {node['id']}", content)
+        if posted is None:
+            return False
+        node["result_id"], node["result_channel_id"] = posted
+        self._save()
+        return True
+
+    # --- Pauses --------------------------------------------------------------
+
+    @staticmethod
+    def _modlog_channel(guild):
+        """The server's mod-log channel (moderation's file, read only), or
+        None."""
+        try:
+            stored = load_json(MODLOG_FILE)
+        except OSError:
+            return None
+        channel_id = stored.get(str(guild.id)) if isinstance(stored, dict) else None
+        channel = guild.get_channel(channel_id) if type(channel_id) is int else None
+        return channel if isinstance(channel, discord.abc.Messageable) else None
+
+    async def _announce_pause(self, guild, guild_data: dict) -> None:
+        """Tells about a season that has just been paused, best effort: the
+        mods with the reason, in the mod-log channel or else the story
+        channel; the story channel with a neutral line, unless the mods were
+        told there already or the channel is what is wrong."""
+        season = guild_data["season"]
+        reason = season["pause_reason"]
+        story_channel = self._story_channel(guild, guild_data)
+        told = None
+        for target in (self._modlog_channel(guild), story_channel):
+            if target is not None and await self._send_text(target, pause_notice(reason)):
+                told = target
+                break
+        logger.info("Story: season %s of guild %s paused (%s), mods told: %s", season["id"], guild.id, reason, told is not None)
+        if reason != "channel" and story_channel is not None and told is not story_channel:
+            await self._send_text(story_channel, PAUSE_LINE)
+
+    async def _pause(self, guild, guild_data: dict, reason: str) -> None:
+        """Pauses the running season with `reason`, saves, and tells."""
+        pause(guild_data["season"], reason)
+        self._save()
+        await self._announce_pause(guild, guild_data)
+
+    # --- Timer ---------------------------------------------------------------
+
+    @tasks.loop(minutes=1)
+    async def _timer(self):
+        for guild in list(self.bot.guilds):
+            try:
+                if cog_enabled(self.bot, guild.id, "story"):
+                    await self._tick(guild, time.time())
+            except Exception:
+                # One guild's trouble must not stop the others, or the loop.
+                logger.exception("Story: timer failed in guild %s", guild.id)
+
+    @_timer.before_loop
+    async def _before_timer(self):
+        await self.bot.wait_until_ready()
+
+    async def _tick(self, guild, now: float) -> None:
+        """One timer step for a guild with a running season: checks the
+        story channel (unusable: the season pauses), makes up for messages
+        that failed to go out, then takes the one step due_step names. State
+        is saved before anything is sent. Under the guild's lock, so a mod
+        command waits for it and it for the command. A guild without a
+        running season is only looked at: it gets no stored entry and no
+        lock."""
+        stored = self.data.get(str(guild.id))
+        season = stored.get("season") if isinstance(stored, dict) else None
+        if not isinstance(season, dict) or season.get("status") != "running":
+            return
+        async with self._lock(guild.id):
+            guild_data = self._guild(guild.id)
+            season = guild_data["season"]
+            if not season or season["status"] != "running":
+                return
+            if self._channel_problem(guild, self._story_channel(guild, guild_data)) is not None:
+                logger.warning("Story: story channel %s unusable in guild %s, pausing", guild_data["channel_id"], guild.id)
+                await self._pause(guild, guild_data, "channel")
+                return
+            await self._catch_up(guild, guild_data, season)
+            if self._guild(guild.id).get("season") is not season or season["status"] != "running":
+                return
+            await self._step(guild, guild_data, season, now)
+
+    async def _catch_up(self, guild, guild_data: dict, season: dict) -> None:
+        """Sends what an earlier tick failed to: the chapter of an open
+        round or the ending, a redraw, the result. Each on its own; what
+        fails waits for the next tick."""
+        node = current_node(season)
+        if node is None:
+            return
+        for name, send in (("chapter", self._send_chapter), ("redraw", self._redraw), ("result", self._send_result)):
+            if not self._same(guild, season, node):
+                return
+            if name == "chapter":
+                due = node["message_id"] is None and (node["phase"] == "open" or not node["options"])
+            elif name == "redraw":
+                due = node["message_id"] is not None and node["resync"]
+            else:
+                due = bool(node["options"]) and node["chosen"] is not None and node["result_id"] is None
+            if not due:
+                continue
+            try:
+                await send(guild, guild_data, node)
+            except Exception:
+                logger.exception("Story: making up the %s of %s failed in guild %s", name, node["id"], guild.id)
+
+    async def _step(self, guild, guild_data: dict, season: dict, now: float) -> None:
+        step = due_step(guild_data, now)
+        if step is None:
+            return
+        node = current_node(season)
+        logger.info("Story: %s in guild %s (season %s, node %s)", step, guild.id, season["id"], node and node["id"])
+        if step == "generate":
+            self._start_chapter(guild, now)
+        elif step == "post":
+            excluded = self._excluded(guild, guild_data)
+            if excluded is None:
+                # Who opted out is unknown: the draft might use them. It waits.
+                return
+            gone = sync_cast(guild_data, excluded)
+            if gone:
+                # The draft was written with them in the cast; the next tick
+                # writes it anew (take_out has dropped it already).
+                guild_data["next_draft"] = None
+                self._save()
+                logger.info("Story: %d left the cast before the chapter was posted in guild %s; the draft is written anew", len(gone), guild.id)
+                return
+            node = post_draft(guild_data, now)
+            self._save()
+            await self._send_chapter(guild, guild_data, node)
+        elif step == "proposal":
+            try:
+                blocked = self._proposal_blocked(guild, guild_data, node["round"])
+            except Exception as e:
+                # Who opted out is unknown: nothing is drawn that might name them.
+                logger.error("Story: could not find who is hidden in guild %s (%s); option D waits", guild.id, type(e).__name__)
+                return
+            shown = chapter_embed(season, node).to_dict()
+            dropped = drop_named_proposals(node, blocked)
+            drawn = draw_proposal(node, f"{guild.id}:{season['id']}:{node['id']}:proposal")
+            # Option D, or the end of the proposal window in the footer.
+            node["resync"] = node["resync"] or chapter_embed(season, node).to_dict() != shown
+            self._save()
+            logger.info("Story: option D in guild %s %s (%d dropped for names)", guild.id, "drawn" if drawn else "not drawn", dropped)
+            if node["resync"]:
+                await self._redraw(guild, guild_data, node)
+        elif step == "close":
+            close_round(node, now)
+            added = join_cast(season, node, self._eligible(guild, guild_data, node))
+            node["resync"] = True
+            self._save()
+            logger.info("Story: round %s closed in guild %s (%d votes, %d joined the cast)", node["id"], guild.id, len(node["votes"]), len(added))
+            await self._redraw(guild, guild_data, node)
+        elif step == "choose":
+            paused = choose_round(season, f"{guild.id}:{season['id']}:{node['id']}")
+            self._save()
+            logger.info("Story: round %s in guild %s chose %s (%s)", node["id"], guild.id, node["chosen"], node["chosen_by"])
+            await self._send_result(guild, guild_data, node)
+            if paused and self._guild(guild.id).get("season") is season and season["status"] == "paused":
+                await self._announce_pause(guild, guild_data)
+        elif step == "resolve":
+            resolve_round(node)
+            self._save()
+        elif step == "finish":
+            if node["message_id"] is None:
+                # The ending did not go out yet: a finished season no longer
+                # ticks, so it would never be posted.
+                return
+            finish_season(guild_data, now)
+            self._save()
+            await self._send_text(self._story_channel(guild, guild_data), f"Staffel {season['id']} ist zu Ende. Danke fürs Mitspielen.")
+
+    def _eligible(self, guild, guild_data: dict, node: dict) -> dict:
+        """{user id: name} of the round's voters who may join the cast: still
+        members, no bots, not opted out. Nobody while who opted out can't be
+        told."""
+        excluded = self._excluded(guild, guild_data)
+        if excluded is None:
+            return {}
+        eligible = {}
+        for key in node["votes"] or ():
+            member = guild.get_member(int(key))
+            # A name of nothing but invisible characters can't be told or checked.
+            if member is not None and not member.bot and int(key) not in excluded and (name := _cast_name(member)):
+                eligible[int(key)] = name
+        return eligible
+
+    @staticmethod
+    def _mark_redraw(guild_data: dict) -> None:
+        """Has the open round's message drawn anew on the next tick: who
+        must not be named changed, and an option may name them."""
+        node = current_node(guild_data["season"]) if guild_data["season"] else None
+        if node is not None and node["phase"] == "open" and node["message_id"] is not None:
+            node["resync"] = True
+
+    def _start_chapter(self, guild, now: float) -> None:
+        """Writes the next chapter in a task of its own, so a request of
+        minutes holds up neither the other guilds nor the next ticks. One per
+        guild at a time."""
+        running = self._tasks.get(guild.id)
+        if running is not None and not running.done():
+            return
+        task = asyncio.create_task(self._chapter_task(guild, now), name=f"story-chapter-{guild.id}")
+        self._tasks[guild.id] = task
+
+        def forget(done, guild_id=guild.id):
+            if self._tasks.get(guild_id) is done:
+                del self._tasks[guild_id]
+
+        task.add_done_callback(forget)
+
+    async def _chapter_task(self, guild, now: float) -> None:
+        try:
+            outcome = await self.generate_chapter(guild, now)
+            if outcome != "paused":
+                return
+            guild_data = self._guild(guild.id)
+            season = guild_data["season"]
+            # generate_chapter paused the season; a mod may have resumed it since.
+            if season and season["status"] == "paused":
+                await self._announce_pause(guild, guild_data)
+        except Exception as e:
+            # No traceback: it could quote members' text.
+            logger.error("Story: chapter task failed in guild %s (%s)", guild.id, type(e).__name__)
+
+    # --- Votes ---------------------------------------------------------------
+
+    @staticmethod
+    def _target_role(guild) -> int | None:
+        """verification's target role on the server (its file, read only),
+        or None if there is none or the file can't tell."""
+        try:
+            stored = load_json(VERIFICATION_FILE)
+        except OSError:
+            return None
+        conf = stored.get(str(guild.id)) if isinstance(stored, dict) else None
+        role_id = conf.get("target_role_id") if isinstance(conf, dict) else None
+        return role_id if type(role_id) is int else None
+
+    def _may_vote(self, guild, member) -> bool:
+        """Whether `member` may vote and propose here (may_vote)."""
+        return may_vote({role.id for role in member.roles}, self._target_role(guild))
+
+    async def vote(self, interaction, season_id: int, node_id: str, key: str) -> None:
+        """A click on a VoteButton for option `key` of round `node_id` in
+        season `season_id`. A button gets no cog_check, so everything is
+        checked here; the answer is ephemeral and fast (no model, no chat)."""
+        async def reply(text):
+            await interaction.response.send_message(text, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+        guild, user = interaction.guild, interaction.user
+        if guild is None or not isinstance(user, discord.Member):
+            return await reply("Abstimmen geht nur auf dem Server.")
+        if not cog_enabled(self.bot, guild.id, "story"):
+            return await reply("Das Story-Spiel ist auf diesem Server ausgeschaltet.")
+        guild_data = self._guild(guild.id)
+        now = time.time()
+        node = votable_node(guild_data, now)
+        season = guild_data["season"]
+        if node is None or season["id"] != season_id or node["id"] != node_id:
+            return await reply("Diese Abstimmung ist geschlossen.")
+        if not self._may_vote(guild, user):
+            return await reply(NOT_VERIFIED)
+        # votable_node has checked the deadline at this `now`: never "closed".
+        outcome = cast_vote(node, user.id, key, now)
+        if outcome == "unknown":
+            return await reply("Diese Option gibt es nicht mehr.")
+        if outcome == "same":
+            return await reply(f"Du hast schon für {key} gestimmt.")
+        lines = [f"Deine Stimme: {key}. Du kannst bis {_clock(node['closes_at'], now)} umstimmen."]
+        # Paid only where bits can be granted: pay_once marks the member paid.
+        economy = self.bot.get_cog("Economy")
+        paying = economy is not None and cog_enabled(self.bot, guild.id, "economy") and pay_once(node, user.id, now)
+        # Saved before the bits go out: after a crash in between, a restart
+        # must not pay this round a second time.
+        self._save()
+        if paying:
+            try:
+                granted = economy.grant(guild.id, user.id, VOTE_BITS, "story vote")
+            except Exception as e:
+                logger.error("Story: granting vote bits failed in guild %s for %s (%s)", guild.id, user.id, type(e).__name__)
+                granted = False
+            if granted:
+                lines.append(f"Dafür bekommst du {VOTE_BITS} Bits.")
+        if outcome == "ok" and str(user.id) not in season["cast"]:
+            excluded = self._excluded(guild, guild_data)
+            # Unknown: nobody joins the cast then, but the hint does no harm.
+            if user.id not in (guild_data["optout"] if excluded is None else excluded):
+                lines.append("Wer abstimmt, kann in der Geschichte als Nebenfigur vorkommen. Mit `/story optout` bist du raus.")
+        await reply(" ".join(lines))
+
+    # --- Commands --------------------------------------------------------------
+
+    @staticmethod
+    async def _reply(ctx, *args, **kwargs):
+        """ctx.reply, private when the command came via / and public via the
+        prefix; never pings."""
+        kwargs.setdefault("allowed_mentions", discord.AllowedMentions.none())
+        return await reply_ephemeral_aware(ctx, *args, **kwargs)
+
+    async def _slash_only(self, ctx, name: str) -> bool:
+        """True, once it has said so, when a command meant for / came with
+        the prefix: its answer is private, or its input is."""
+        if ctx.interaction is not None:
+            return False
+        await self._reply(ctx, f"Das geht nur als Slash-Befehl: `/story {name}`.")
+        return True
+
+    async def cog_command_error(self, ctx, error):
+        if isinstance(error, commands.NoPrivateMessage):
+            await self._reply(ctx, "Das geht nur auf einem Server.")
+        elif isinstance(error, commands.CheckAnyFailure):
+            await self._reply(ctx, "Das dürfen nur Mods mit dem Recht „Server verwalten“.")
+        elif isinstance(error, commands.ChannelNotFound):
+            await self._reply(ctx, "Diesen Kanal finde ich nicht.")
+        elif isinstance(error, commands.MemberNotFound):
+            await self._reply(ctx, "Dieses Mitglied finde ich nicht.")
+        elif isinstance(error, commands.RangeError):
+            await self._reply(ctx, f"Erlaubt ist {error.minimum} bis {error.maximum}.")
+        elif isinstance(error, commands.MissingRequiredArgument):
+            await self._reply(ctx, f"Da fehlt noch etwas: `{error.param.name}`.")
+        elif isinstance(error, commands.BadArgument):
+            await self._reply(ctx, "Damit kann ich nichts anfangen. Prüf die Angaben und versuch es noch einmal.")
+        elif await common_error_reply(ctx, error, reply=lambda *a, **k: self._reply(ctx, *a, **k)):
+            return
+        else:
+            raise error
+
+    def _cancel_chapter(self, guild) -> None:
+        """Stops the guild's chapter request: what it would bring back no
+        longer fits."""
+        task = self._tasks.get(guild.id)
+        if task is not None and not task.done():
+            task.cancel()
+            logger.info("Story: chapter request cancelled in guild %s", guild.id)
+
+    @staticmethod
+    def _leaves_line(season: dict) -> str:
+        """What happens to a character taken out of the cast."""
+        if current_node(season) is None:
+            return "Vor dem ersten Kapitel heißt das: Die Figur kommt nicht vor."
+        return "Die Figur verlässt die Geschichte im nächsten Kapitel. Schon gepostete Kapitel bleiben, wie sie sind."
+
+    def _status_text(self, guild, guild_data: dict, user_id: int, now: float, blocked_names=()) -> str:
+        """Where the game stands, for /story status; the option chosen as
+        option_hidden allows with `blocked_names`."""
+        season = guild_data["season"]
+        node = current_node(season) if season else None
+        if not season or (season["status"] == "finished" and node is None):
+            return NO_SEASON
+        sid = season["id"]
+        if season["status"] == "setup":
+            return f"Staffel {sid} wird vorbereitet und beginnt bald."
+        if season["status"] == "finished":
+            return f"Staffel {sid} ist zu Ende."
+        paused = season["status"] == "paused"
+        if node is None:
+            lines = [f"Staffel {sid} hat begonnen."]
+        elif not node["options"]:
+            lines = [f"Staffel {sid}: Das Ende ist erzählt."]
+        else:
+            lines = [f"Staffel {sid}, Runde {node['round']} von {season['rounds_total']}."]
+        if paused:
+            lines.append(f"{PAUSE_LINE} {pause_why(season['pause_reason'])}")
+        if node is not None and node["options"]:
+            if node["phase"] == "open" and paused:
+                lines.append("Die Abstimmung ruht, bis es weitergeht.")
+            elif node["phase"] == "open" and now < node["closes_at"]:
+                lines.append(f"Abstimmung offen bis {_clock(node['closes_at'], now)}.")
+                if PROPOSALS_ENABLED and not node["proposal_done"] and now < node["proposal_at"]:
+                    lines.append(f"Vorschläge mit `/story vorschlag` bis {_clock(node['proposal_at'], now)}.")
+            else:
+                chosen = chosen_option(node)
+                lines.append("Die Abstimmung ist geschlossen." + (f" Gewählt: {_option_title(chosen, blocked_names)}." if chosen else ""))
+            mine = (node["votes"] or {}).get(str(user_id))
+            if mine:
+                lines.append(f"Deine Stimme: {mine}.")
+        if not paused and (node is None or (node["options"] and node["phase"] != "open")):
+            final = node is not None and is_final_round(season, node["round"] + 1)
+            last_day = None if node is None else _local(node["closed_at"], STORY_TZ).date().isoformat()
+            post = next_post_at(now, last_day=last_day, final=final)
+            what = "Das erste Kapitel" if node is None else "Das Ende" if final else "Das nächste Kapitel"
+            lines.append(f"{what} erscheint " + ("in Kürze." if post <= now else f"ab {_clock(post, now)}."))
+        if node is not None and node["message_id"] and node["channel_id"]:
+            lines.append(f"Zum Kapitel: {jump_link(guild.id, node['channel_id'], node['message_id'])}")
+        return "\n".join(lines)
+
+    @commands.hybrid_group(
+        name="story", invoke_without_command=True, fallback="status", case_insensitive=True,
+        description="Die Story des Servers: wo sie steht, Runde, Fristen und deine Stimme.",
+    )
+    @commands.guild_only()
+    async def story(self, ctx):
+        """Where the game stands. Via / while a round is open also the
+        chapter with its buttons, privately: how a member reaches a round
+        whose message was deleted. Via the prefix text and link only, the
+        buttons belong in the story channel."""
+        guild_data = self._guild(ctx.guild.id)
+        now = time.time()
+        season = guild_data["season"]
+        current = current_node(season) if season else None
+        blocked = () if current is None else self._shown_blocked(ctx.guild, guild_data, current)
+        text = self._status_text(ctx.guild, guild_data, ctx.author.id, now, blocked)
+        node = votable_node(guild_data, now)
+        if ctx.interaction is not None and node is not None:
+            await self._reply(
+                ctx, text, embed=chapter_embed(season, node, blocked_names=blocked),
+                view=round_view(ctx.guild.id, season, node, blocked_names=blocked),
+            )
+        else:
+            await self._reply(ctx, text)
+
+    @story.command(name="vorschlag", description=f"Eine eigene Option für die laufende Runde vorschlagen (bis {_hhmm(PROPOSAL_TIME)}).")
+    @commands.guild_only()
+    @app_commands.describe(text=f"Was die Figuren als Nächstes tun sollen, höchstens {PROPOSAL_MAX_CHARS} Zeichen.")
+    async def story_vorschlag(self, ctx, *, text: str):
+        """A member's proposal for option D. Slash only: the answer, a
+        refusal with its reason included, is the member's alone."""
+        if await self._slash_only(ctx, "vorschlag"):
+            return
+        guild = ctx.guild
+        if not self._may_vote(guild, ctx.author):
+            await self._reply(ctx, NOT_VERIFIED)
+            return
+        await ctx.defer(ephemeral=True)
+        outcome, reason = await self.check_proposal(guild, ctx.author.id, text)
+        logger.info("Story: proposal of %s in guild %s (%d chars): %s", ctx.author.id, guild.id, len(text), outcome)
+        answer = _PROPOSAL_REPLIES.get(outcome, _PROPOSAL_REPLIES["unavailable"])
+        await self._reply(ctx, f"{answer} {reason}" if outcome == "refused" and reason else answer)
+
+    @story.command(name="optout", description="Nicht mehr als Figur in der Story vorkommen.")
+    @commands.guild_only()
+    async def story_optout(self, ctx):
+        """Takes the member out of the story. Never reads chat, so it always
+        works."""
+        if await self._slash_only(ctx, "optout"):
+            return
+        await ctx.defer(ephemeral=True)
+        async with self._lock(ctx.guild.id):
+            guild_data = self._guild(ctx.guild.id)
+            set_optout(guild_data, ctx.author.id, True)
+            was_cast = take_out(guild_data, ctx.author.id)
+            self._mark_redraw(guild_data)
+            self._save()
+            leaves = self._leaves_line(guild_data["season"]) if was_cast else None
+        logger.info("Story: %s opted out in guild %s (taken out of the cast: %s)", ctx.author.id, ctx.guild.id, was_cast)
+        lines = ["Du kommst in der Story nicht mehr vor."]
+        if leaves:
+            lines.append(leaves)
+        lines += [
+            API_NOTE,
+            "Mit `/story optin` kannst du wieder mitspielen.",
+        ]
+        await self._reply(ctx, " ".join(lines))
+
+    @story.command(name="optin", description="Wieder als Figur in der Story vorkommen können.")
+    @commands.guild_only()
+    async def story_optin(self, ctx):
+        """Lets the member appear again. Whoever opted out of chat's memory
+        gets the override, which lifts that for the story only."""
+        if await self._slash_only(ctx, "optin"):
+            return
+        guild = ctx.guild
+        await ctx.defer(ephemeral=True)
+        async with self._lock(guild.id):
+            try:
+                chat_out = ctx.author.id in self._chat_optout(guild)
+            except Exception as e:
+                logger.error("Story: could not find who opted out in guild %s (%s); optin of %s not taken", guild.id, type(e).__name__, ctx.author.id)
+                await self._reply(ctx, "Das geht gerade nicht. Versuch es später noch einmal.")
+                return
+            set_optout(self._guild(guild.id), ctx.author.id, False, chat_out=chat_out)
+            self._save()
+        logger.info("Story: %s opted in in guild %s (override for chat: %s)", ctx.author.id, guild.id, chat_out)
+        lines = ["Du kannst wieder in der Story vorkommen."]
+        if chat_out:
+            lines.append("Das gilt nur für die Story: Bei Kurisus Gedächtnis (`/mynotes`) bleibst du abgemeldet.")
+        lines += [
+            API_NOTE,
+            "In die Besetzung kommt, wer beim Start einer Staffel ausgewählt wird oder in einer Runde abstimmt. "
+            "Wer die Besetzung einer Staffel verlassen hat, kommt in dieser Staffel nicht zurück.",
+        ]
+        await self._reply(ctx, " ".join(lines))
+
+    @story.group(
+        name="besetzung", invoke_without_command=True, fallback="zeigen", case_insensitive=True,
+        description="Wer in der Story mitspielt, mit Rolle.",
+    )
+    @commands.guild_only()
+    async def story_besetzung(self, ctx):
+        """Who plays, with their roles. Nobody who opted out, even before
+        the next chapter takes them out of the cast, and no names at all
+        while who opted out can't be told."""
+        guild_data = self._guild(ctx.guild.id)
+        season = guild_data["season"]
+        if not season:
+            await self._reply(ctx, NO_SEASON)
+            return
+        if season["status"] == "setup":
+            await self._reply(ctx, "Die Besetzung wird gewählt, wenn die Staffel beginnt.")
+            return
+        excluded = self._excluded(ctx.guild, guild_data)
+        if excluded is None:
+            await self._reply(ctx, "Die Besetzung kann ich gerade nicht zeigen. Versuch es später noch einmal.")
+            return
+        playing = [entry for uid, entry in season["cast"].items() if entry["left"] is None and int(uid) not in excluded]
+        if not playing:
+            await self._reply(ctx, "Gerade spielt niemand mit. Wer abstimmt, kann dazukommen.")
+            return
+        rows = [
+            f"{discord.utils.escape_markdown(_one_line(e['name']))} — {discord.utils.escape_markdown(e['role'])}"
+            for e in playing
+        ]
+        await self._reply(ctx, f"Besetzung von Staffel {season['id']}:\n" + "\n".join(rows))
+
+    @story_besetzung.command(name="entfernen", description="Ein Mitglied aus der Besetzung nehmen (Mods).")
+    @has_permissions_or_owner(manage_guild=True)
+    @commands.guild_only()
+    @app_commands.describe(member="Wer nicht mehr mitspielen soll.")
+    async def story_besetzung_entfernen(self, ctx, member: discord.Member):
+        """Takes a member out of the running story."""
+        await ctx.defer(ephemeral=True)
+        async with self._lock(ctx.guild.id):
+            guild_data = self._guild(ctx.guild.id)
+            name = discord.utils.escape_markdown(_cast_name(member)) or "Das Mitglied"
+            if not take_out(guild_data, member.id):
+                await self._reply(ctx, f"{name} spielt gerade nicht mit.")
+                return
+            self._mark_redraw(guild_data)
+            self._save()
+            logger.info("Story: %s taken out of the cast in guild %s by %s", member.id, ctx.guild.id, ctx.author.id)
+            text = f"{name} ist aus der Besetzung genommen. {self._leaves_line(guild_data['season'])}"
+            if current_node(guild_data["season"]) is None:
+                # take_out forgets a cast entry from before the first chapter.
+                text += " Wer abstimmt, kann aber wieder dazukommen; ganz raus ist nur, wer sich mit `/story optout` abmeldet."
+            await self._reply(ctx, text)
+
+    @story.group(
+        name="kanal", invoke_without_command=True, fallback="zeigen", case_insensitive=True,
+        description="Den Story-Kanal zeigen (Mods).",
+    )
+    @has_permissions_or_owner(manage_guild=True)
+    @commands.guild_only()
+    async def story_kanal(self, ctx):
+        """The story channel, and what is wrong with it if anything is."""
+        guild_data = self._guild(ctx.guild.id)
+        if guild_data["channel_id"] is None:
+            await self._reply(ctx, "Es ist kein Story-Kanal gesetzt. Setzen mit `/story kanal set`.")
+            return
+        channel = self._story_channel(ctx.guild, guild_data)
+        problem = self._channel_problem(ctx.guild, channel)
+        if channel is None:
+            await self._reply(ctx, f"{problem} Neu setzen mit `/story kanal set`.")
+            return
+        await self._reply(ctx, f"Der Story-Kanal ist {channel.mention}." + (f" {problem}" if problem else ""))
+
+    @story_kanal.command(name="set", description="Den Kanal festlegen, in dem die Story läuft (Mods).")
+    @has_permissions_or_owner(manage_guild=True)
+    @commands.guild_only()
+    @app_commands.describe(channel="Ein Textkanal, in dem ich senden, einbetten und den Verlauf lesen darf.")
+    async def story_kanal_set(self, ctx, channel: discord.TextChannel):
+        """Sets the story channel. An open round moves along unless its
+        message is in that channel already: its old message loses its
+        buttons (also after /story kanal aus, the message knows its
+        channel), and it is posted anew in the new channel (once the season
+        runs)."""
+        await ctx.defer(ephemeral=True)
+        guild = ctx.guild
+        problem = self._channel_problem(guild, channel)
+        if problem is not None:
+            await self._reply(ctx, f"{channel.mention} geht nicht. {problem}")
+            return
+        async with self._lock(guild.id):
+            guild_data = self._guild(guild.id)
+            season = guild_data["season"]
+            node = current_node(season) if season and season["status"] in ("running", "paused") else None
+            # Where the open round is now: its message's channel, or for a
+            # round not posted yet the story channel it would go to.
+            moving = node is not None and node["phase"] == "open" and (
+                (node["channel_id"] if node["message_id"] is not None else guild_data["channel_id"]) != channel.id
+            )
+            guild_data["channel_id"] = channel.id
+            old_message = old_channel = None
+            if moving and node["message_id"] is not None:
+                old_message = node["message_id"]
+                old_channel = guild.get_channel(node["channel_id"])
+                node["message_id"] = None
+                node["channel_id"] = None
+                node["resync"] = False
+            self._save()
+            logger.info("Story: channel set to %s in guild %s by %s (open round moved: %s)", channel.id, guild.id, ctx.author.id, moving)
+            lines = [f"Der Story-Kanal ist jetzt {channel.mention}."]
+            if old_message is not None and isinstance(old_channel, discord.abc.Messageable):
+                try:
+                    await old_channel.get_partial_message(old_message).edit(view=None, allowed_mentions=discord.AllowedMentions.none())
+                except discord.HTTPException as e:
+                    logger.info("Story: could not remove the buttons of message %s in guild %s (HTTP %s)", old_message, guild.id, e.status)
+            if moving:
+                if season["status"] == "running" and self._same(guild, season, node):
+                    sent = await self._send_chapter(guild, guild_data, node)
+                    lines.append("Die offene Runde ist dort neu gepostet." if sent else "Die offene Runde konnte dort noch nicht gepostet werden; ich versuche es weiter.")
+                elif season["status"] == "paused":
+                    lines.append("Die offene Runde wird dort gepostet, sobald es weitergeht.")
+            if season and season["status"] == "paused" and season["pause_reason"] == "channel":
+                lines.append("Die Staffel pausiert noch. Mit `/story weiter` geht es weiter.")
+            await self._reply(ctx, " ".join(lines))
+
+    @story_kanal.command(name="aus", description="Den Story-Kanal entfernen; eine laufende Staffel pausiert (Mods).")
+    @has_permissions_or_owner(manage_guild=True)
+    @commands.guild_only()
+    async def story_kanal_aus(self, ctx):
+        """Removes the story channel; a running season pauses."""
+        await ctx.defer(ephemeral=True)
+        async with self._lock(ctx.guild.id):
+            guild_data = self._guild(ctx.guild.id)
+            guild_data["channel_id"] = None
+            season = guild_data["season"]
+            paused = bool(season) and season["status"] == "running"
+            if paused:
+                pause(season, "channel")
+            self._save()
+            logger.info("Story: channel removed in guild %s by %s (season paused: %s)", ctx.guild.id, ctx.author.id, paused)
+            text = "Der Story-Kanal ist entfernt."
+            if paused:
+                text += " Die laufende Staffel pausiert. Mit `/story kanal set` und dann `/story weiter` geht es weiter."
+            await self._reply(ctx, text)
+
+    async def _show_bible(self, ctx, guild, season: dict) -> None:
+        """The bible in two private messages (bible_embeds), with what a mod
+        can do next while the season waits for it."""
+        first, second = bible_embeds(season)
+        lines = [f"Die Bibel für Staffel {season['id']}. Sie bleibt geheim: Nur Mods sehen sie."]
+        if season["status"] == "setup":
+            lines.append("Annehmen mit `/story bibel annehmen`, neu schreiben lassen mit `/story bibel neu`, verwerfen mit `/story ende`.")
+            if self._target_role(guild) is None:
+                lines.append("Auf diesem Server ist keine Verifikationsrolle gesetzt: Alle Mitglieder dürfen abstimmen.")
+        await self._reply(ctx, "\n".join(lines), embed=first)
+        await self._reply(ctx, embed=second)
+
+    async def _bible_outcome(self, ctx, guild, season: dict, outcome: str) -> None:
+        """Answers a mod after generate_bible, under the guild's lock: the
+        bible is shown only while its season still waits for it."""
+        current = self._guild(guild.id)["season"] is season and season["status"] == "setup"
+        if outcome == "ok" and current and season["bible"]:
+            await self._show_bible(ctx, guild, season)
+        elif outcome == "skip" or not current:
+            await self._reply(ctx, "Die Staffel hat sich inzwischen geändert; diese Bibel ist nicht gespeichert.")
+        else:
+            await self._reply(
+                ctx, f"Die Bibel konnte nicht geschrieben werden (Grund: {outcome}). "
+                "Mit `/story bibel neu` noch einmal versuchen, mit `/story ende` verwerfen.",
+            )
+
+    @story.command(name="start", description="Eine neue Staffel vorbereiten: Die Bibel wird geschrieben (Mods).")
+    @has_permissions_or_owner(manage_guild=True)
+    @commands.guild_only()
+    @app_commands.describe(
+        runden=f"Runden mit Abstimmung, {ROUNDS_MIN} bis {ROUNDS_MAX} (Standard {ROUNDS_DEFAULT}).",
+        ton=f"Wunsch für den Ton dieser Staffel, höchstens {TONE_MAX_CHARS} Zeichen.",
+    )
+    async def story_start(
+        self, ctx, runden: commands.Range[int, ROUNDS_MIN, ROUNDS_MAX] = ROUNDS_DEFAULT, *, ton: Optional[str] = None,
+    ):
+        """Starts a season in "setup" and has its bible written, to be shown
+        to the mod. Slash only: the bible is secret."""
+        if await self._slash_only(ctx, "start"):
+            return
+        await ctx.defer(ephemeral=True)
+        guild = ctx.guild
+        tone = _one_line(ton or "") or None
+        if tone is not None and len(tone) > TONE_MAX_CHARS:
+            await self._reply(ctx, f"Der Tonwunsch ist zu lang: höchstens {TONE_MAX_CHARS} Zeichen.")
+            return
+        async with self._lock(guild.id):
+            guild_data = self._guild(guild.id)
+            refusal = self._channel_refusal(guild, guild_data)
+            if refusal is not None:
+                await self._reply(ctx, refusal)
+                return
+            if not llm.configured():
+                await self._reply(ctx, "Das Modell ist nicht eingerichtet: Es fehlt der API-Schlüssel.")
+                return
+            season = guild_data["season"]
+            if season and season["status"] == "setup":
+                await self._reply(
+                    ctx, f"Staffel {season['id']} wird schon vorbereitet. Ansehen mit `/story bibel zeigen`, dann "
+                    "`/story bibel annehmen` oder `/story bibel neu`; `/story ende` verwirft sie.",
+                )
+                return
+            if season and season["status"] in ("running", "paused"):
+                await self._reply(ctx, f"Staffel {season['id']} läuft noch. Erst mit `/story ende` beenden.")
+                return
+            season = new_season(guild_data, rounds=runden, tone=tone)
+            self._save()
+        logger.info("Story: season %s set up in guild %s by %s (%d rounds, tone %d chars)", season["id"], guild.id, ctx.author.id, season["rounds_total"], len(tone or ""))
+        # Not under the lock: the model takes a while. generate_bible checks
+        # the season again before it keeps the bible.
+        outcome = await self.generate_bible(guild)
+        logger.info("Story: bible for season %s in guild %s: %s", season["id"], guild.id, outcome)
+        async with self._lock(guild.id):
+            await self._bible_outcome(ctx, guild, season, outcome)
+
+    @story.group(
+        name="bibel", invoke_without_command=True, fallback="zeigen", case_insensitive=True,
+        description="Die geheime Bibel der Staffel ansehen (Mods).",
+    )
+    @has_permissions_or_owner(manage_guild=True)
+    @commands.guild_only()
+    async def story_bibel(self, ctx):
+        """The season's bible. Slash only: it is secret."""
+        if await self._slash_only(ctx, "bibel zeigen"):
+            return
+        season = self._guild(ctx.guild.id)["season"]
+        if not season or not season["bible"]:
+            await self._reply(ctx, "Es gibt gerade keine Bibel. Eine neue Staffel beginnt mit `/story start`.")
+            return
+        await self._show_bible(ctx, ctx.guild, season)
+
+    @story_bibel.command(name="neu", description="Die Bibel neu schreiben lassen, solange die Staffel vorbereitet wird (Mods).")
+    @has_permissions_or_owner(manage_guild=True)
+    @commands.guild_only()
+    async def story_bibel_neu(self, ctx):
+        """Has the bible of a season in "setup" written anew."""
+        if await self._slash_only(ctx, "bibel neu"):
+            return
+        await ctx.defer(ephemeral=True)
+        async with self._lock(ctx.guild.id):
+            season = self._guild(ctx.guild.id)["season"]
+            if not season or season["status"] != "setup":
+                await self._reply(ctx, "Eine neue Bibel gibt es nur, solange eine Staffel vorbereitet wird (`/story start`).")
+                return
+        # Not under the lock: the model takes a while (see story_start).
+        outcome = await self.generate_bible(ctx.guild)
+        logger.info("Story: bible for season %s in guild %s written anew by %s: %s", season["id"], ctx.guild.id, ctx.author.id, outcome)
+        async with self._lock(ctx.guild.id):
+            await self._bible_outcome(ctx, ctx.guild, season, outcome)
+
+    def _announcement(self, guild, season: dict, added) -> str:
+        """The start of a season in the story channel: how it is played,
+        who plays, and what goes to the model about them."""
+        vote = (
+            f"Jeden Tag um {_hhmm(POST_TIME)} erscheint ein Kapitel. Bis {_hhmm(CLOSE_TIME)} stimmt ihr mit den Buttons "
+            "darunter ab, wie es weitergeht"
+        )
+        if PROPOSALS_ENABLED:
+            vote += f", und bis {_hhmm(PROPOSAL_TIME)} kann jeder mit `/story vorschlag` eine eigene Option vorschlagen"
+        vote += "."
+        if self.bot.get_cog("Economy") is not None and cog_enabled(self.bot, guild.id, "economy"):
+            vote += f" Wer abstimmt, bekommt {VOTE_BITS} Bits."
+        names = [discord.utils.escape_markdown(season["cast"][str(uid)]["name"]) for uid in added]
+        cast = f"Zu Beginn spielen mit: {', '.join(names)}." if names else "Noch spielt niemand mit."
+        return "\n\n".join([
+            f"Staffel {season['id']} der Story beginnt.",
+            vote,
+            f"Mitglieder dieses Servers kommen in der Geschichte als Nebenfiguren vor. {cast} Wer abstimmt, kann dazukommen.",
+            f"Für jede Figur geht an die Anthropic-API: {API_MATERIAL}. Mit `/story optout` bist du jederzeit raus.",
+        ])
+
+    @story_bibel.command(name="annehmen", description="Die Bibel annehmen: Besetzung wählen und die Staffel starten (Mods).")
+    @has_permissions_or_owner(manage_guild=True)
+    @commands.guild_only()
+    async def story_bibel_annehmen(self, ctx):
+        """Accepts the bible: picks the cast, sets the season running and
+        announces it. Never picks a cast while who opted out is unknown."""
+        guild = ctx.guild
+        await ctx.defer(ephemeral=True)
+        waiting = "Es gibt keine Bibel, die auf Abnahme wartet. Eine neue Staffel beginnt mit `/story start`."
+        async with self._lock(guild.id):
+            season = self._guild(guild.id)["season"]
+            if not season or season["status"] != "setup" or not season["bible"]:
+                await self._reply(ctx, waiting)
+                return
+            try:
+                active = await self.active_ids(guild)
+            except Exception as e:
+                logger.warning("Story: could not read who was active in guild %s (%s); the cast is drawn", guild.id, type(e).__name__)
+                active = []
+            # From here on no await until the season is saved.
+            guild_data = self._guild(guild.id)
+            season = guild_data["season"]
+            if not season or season["status"] != "setup" or not season["bible"]:
+                await self._reply(ctx, waiting)
+                return
+            refusal = self._channel_refusal(guild, guild_data)
+            if refusal is not None:
+                await self._reply(ctx, refusal)
+                return
+            excluded = self._excluded(guild, guild_data)
+            if excluded is None:
+                await self._reply(ctx, "Ich kann gerade nicht feststellen, wer sich abgemeldet hat, und wähle so keine Besetzung. Versuch es später noch einmal.")
+                return
+            members = [(m.id, m.bot) for m in guild.members]
+            names = {m.id: name for m in guild.members if not m.bot and (name := _cast_name(m))}
+            added = begin_season(
+                guild_data, members, active=active, excluded=excluded, names=names,
+                seed=f"{guild.id}:{season['id']}:cast",
+            )
+            if added is None:
+                await self._reply(ctx, waiting)
+                return
+            self._save()
+            logger.info("Story: season %s started in guild %s by %s (cast %d of %d active)", season["id"], guild.id, ctx.author.id, len(added), len(active))
+            announced = await self._send_text(self._story_channel(guild, guild_data), self._announcement(guild, season, added))
+            lines = [
+                f"Staffel {season['id']} läuft. In der Besetzung: {_count(len(added), 'Mitglied', 'Mitglieder')}.",
+                f"Das erste Kapitel wird jetzt geschrieben und ab {_hhmm(POST_TIME)} gepostet, sobald bis {_hhmm(CLOSE_TIME)} "
+                f"noch mindestens {MIN_VOTING_SECONDS // 3600} Stunden zum Abstimmen bleiben.",
+            ]
+            if not announced:
+                lines.append("Die Ankündigung im Story-Kanal ging nicht raus.")
+            await self._reply(ctx, " ".join(lines))
+
+    @story.command(name="pause", description="Die laufende Staffel anhalten (Mods).")
+    @has_permissions_or_owner(manage_guild=True)
+    @commands.guild_only()
+    async def story_pause(self, ctx):
+        """Pauses the running season: no votes, no chapters until /story weiter."""
+        await ctx.defer(ephemeral=True)
+        async with self._lock(ctx.guild.id):
+            guild_data = self._guild(ctx.guild.id)
+            season = guild_data["season"]
+            if not season or season["status"] != "running":
+                paused = bool(season) and season["status"] == "paused"
+                await self._reply(ctx, "Die Staffel pausiert schon." if paused else NOT_RUNNING)
+                return
+            pause(season, "mod")
+            self._save()
+            logger.info("Story: season %s paused in guild %s by %s", season["id"], ctx.guild.id, ctx.author.id)
+            await self._send_text(self._story_channel(ctx.guild, guild_data), PAUSE_LINE)
+            await self._reply(ctx, "Die Staffel pausiert. Mit `/story weiter` geht es weiter.")
+
+    @story.command(name="weiter", description="Eine pausierte Staffel fortsetzen (Mods).")
+    @has_permissions_or_owner(manage_guild=True)
+    @commands.guild_only()
+    async def story_weiter(self, ctx):
+        """Resumes a paused season. An open round gets its voting time back,
+        and its message is posted anew or redrawn."""
+        await ctx.defer(ephemeral=True)
+        guild = ctx.guild
+        async with self._lock(guild.id):
+            guild_data = self._guild(guild.id)
+            season = guild_data["season"]
+            if not season or season["status"] != "paused":
+                running = bool(season) and season["status"] == "running"
+                await self._reply(ctx, "Die Staffel läuft schon." if running else "Es gibt keine pausierte Staffel.")
+                return
+            refusal = self._channel_refusal(guild, guild_data)
+            if refusal is not None:
+                await self._reply(ctx, refusal)
+                return
+            now = time.time()
+            resume(season, now)
+            node = current_node(season)
+            open_round = node is not None and node["phase"] == "open"
+            if open_round and node["message_id"] is not None:
+                # The deadline may have moved.
+                node["resync"] = True
+            self._save()
+            logger.info("Story: season %s resumed in guild %s by %s", season["id"], guild.id, ctx.author.id)
+            await self._send_text(self._story_channel(guild, guild_data), "Die Geschichte geht weiter.")
+            if open_round and self._same(guild, season, node) and season["status"] == "running" and node["phase"] == "open":
+                if node["message_id"] is None:
+                    await self._send_chapter(guild, guild_data, node)
+                else:
+                    await self._redraw(guild, guild_data, node)
+            text = "Die Staffel läuft wieder."
+            if open_round:
+                text += f" Abstimmung bis {_clock(node['closes_at'], now)}."
+            await self._reply(ctx, text)
+
+    @story.command(name="ende", description="Die Staffel beenden (Mods).")
+    @has_permissions_or_owner(manage_guild=True)
+    @commands.guild_only()
+    async def story_ende(self, ctx):
+        """Ends the season, or discards one that waits for its bible."""
+        await ctx.defer(ephemeral=True)
+        guild = ctx.guild
+        async with self._lock(guild.id):
+            guild_data = self._guild(guild.id)
+            season = guild_data["season"]
+            if not season or season["status"] == "finished":
+                await self._reply(ctx, NOT_RUNNING)
+                return
+            began = season["status"] != "setup"
+            node = current_node(season)
+            was_open = node is not None and node["phase"] == "open"
+            self._cancel_chapter(guild)
+            finish_season(guild_data, time.time())
+            self._save()
+            logger.info("Story: season %s ended in guild %s by %s", season["id"], guild.id, ctx.author.id)
+            if was_open and node["message_id"] is not None:
+                # In the message's own channel, also after /story kanal aus.
+                await self._redraw(guild, guild_data, node)
+            if began:
+                await self._send_text(self._story_channel(guild, guild_data), f"Staffel {season['id']} ist beendet.")
+            await self._reply(ctx, f"Staffel {season['id']} ist beendet." if began else f"Die vorbereitete Staffel {season['id']} ist verworfen.")
+
+    @story.command(name="neu", description="Den Entwurf des nächsten Kapitels verwerfen und neu schreiben lassen (Mods).")
+    @has_permissions_or_owner(manage_guild=True)
+    @commands.guild_only()
+    async def story_neu(self, ctx):
+        """Drops the next chapter while it waits to be posted; the timer
+        writes it anew."""
+        await ctx.defer(ephemeral=True)
+        async with self._lock(ctx.guild.id):
+            guild_data = self._guild(ctx.guild.id)
+            season = guild_data["season"]
+            if not season or season["status"] not in ("running", "paused"):
+                await self._reply(ctx, NOT_RUNNING)
+                return
+            if guild_data["next_draft"] is None:
+                await self._reply(
+                    ctx, "Es gibt keinen Entwurf zum Verwerfen. Ein schon gepostetes Kapitel nimmt `/story zurueckziehen` zurück.",
+                )
+                return
+            guild_data["next_draft"] = None
+            self._save()
+            logger.info("Story: draft dropped in guild %s by %s", ctx.guild.id, ctx.author.id)
+            await self._reply(ctx, "Der Entwurf des nächsten Kapitels ist verworfen. Es wird neu geschrieben.")
+
+    @story.command(name="zurueckziehen", description="Das gepostete Kapitel zurücknehmen: Stimmen verfallen, es wird neu geschrieben (Mods).")
+    @has_permissions_or_owner(manage_guild=True)
+    @commands.guild_only()
+    async def story_zurueckziehen(self, ctx):
+        """Takes back the posted chapter (retract_round) and deletes its
+        messages, each in the channel it went to."""
+        await ctx.defer(ephemeral=True)
+        guild = ctx.guild
+        async with self._lock(guild.id):
+            guild_data = self._guild(guild.id)
+            node = retract_round(guild_data)
+            if node is None:
+                await self._reply(ctx, "Es gibt kein gepostetes Kapitel, das sich zurückziehen ließe.")
+                return
+            self._cancel_chapter(guild)
+            self._save()
+            logger.info("Story: chapter %s retracted in guild %s by %s", node["id"], guild.id, ctx.author.id)
+            deleted = True
+            for message_id, channel_id in ((node["message_id"], node["channel_id"]), (node["result_id"], node["result_channel_id"])):
+                if message_id is None:
+                    continue
+                channel = guild.get_channel(channel_id)
+                if not isinstance(channel, discord.abc.Messageable):
+                    deleted = False
+                    continue
+                try:
+                    await channel.get_partial_message(message_id).delete()
+                except discord.HTTPException as e:
+                    deleted = False
+                    logger.info("Story: could not delete message %s in guild %s (HTTP %s)", message_id, guild.id, e.status)
+            text = (
+                f"Kapitel {node['round']} ist zurückgezogen, die Stimmen der Runde verfallen. "
+                "Ein neues Kapitel wird geschrieben und zum nächsten Termin gepostet."
+            )
+            if not deleted:
+                text += " Die alte Nachricht konnte ich nicht löschen."
+            await self._reply(ctx, text)
+
+    @story.command(name="streichen", description="Option D der laufenden Runde streichen (Mods).")
+    @has_permissions_or_owner(manage_guild=True)
+    @commands.guild_only()
+    async def story_streichen(self, ctx):
+        """Strikes option D of the open round; the votes for it lapse."""
+        await ctx.defer(ephemeral=True)
+        async with self._lock(ctx.guild.id):
+            guild_data = self._guild(ctx.guild.id)
+            season = guild_data["season"]
+            node = current_node(season) if season and season["status"] in ("running", "paused") else None
+            if node is None or not remove_proposal(node):
+                await self._reply(ctx, "Es gibt keine Option D, die sich streichen ließe.")
+                return
+            node["resync"] = True
+            self._save()
+            logger.info("Story: option D of %s struck in guild %s by %s", node["id"], ctx.guild.id, ctx.author.id)
+            await self._redraw(ctx.guild, guild_data, node)
+            await self._reply(ctx, "Option D ist gestrichen. Wer dafür gestimmt hat, kann neu abstimmen.")
 
 
 async def setup(bot):

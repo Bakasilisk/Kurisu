@@ -72,6 +72,7 @@ INITIAL_EXTENSIONS = [
     "cogs.summary",
     "cogs.explain",
     "cogs.chat",
+    "cogs.story",
     "cogs.reminders",
     "cogs.tickets",
     "cogs.export",
