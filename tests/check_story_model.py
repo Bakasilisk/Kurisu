@@ -21,6 +21,11 @@ def ok(c, l):
 def at(day, hour, minute=0):
     return datetime.datetime(2026, 12, day, hour, minute, tzinfo=story.STORY_TZ).timestamp()
 
+# The cog reads the clock itself; here it stands still, so that no check
+# depends on the day it runs.
+NOW = at(10, 3)
+story.time = NS(time=lambda: NOW, strftime=time.strftime, gmtime=time.gmtime)
+
 WORDS = " ".join(["Wort"] * 150)
 def opt(title, risk="mid", text="Was dann geschieht."): return NS(title=title, text=text, risk=risk)
 def changes(**kw):
@@ -303,7 +308,7 @@ ok("mostly in #allgemein;" in calls[0]["content"], "and its excluded channels ar
 with open(story.CHAT_MEMORY_FILE, "w") as f: f.write("[1, 2]")
 cog, guild, g, s = setup_cog(chat=False)
 calls.clear()
-ok(run(cog.generate_chapter(guild, at(10, 3))) == "retry" and not calls and s["gen_failures"] == 1 and s["retry_at"] > time.time() and "102" in s["cast"], "who opted out can't be found out: nothing is sent, and it is tried again later")
+ok(run(cog.generate_chapter(guild, at(10, 3))) == "retry" and not calls and s["gen_failures"] == 1 and s["retry_at"] > NOW and "102" in s["cast"], "who opted out can't be found out: nothing is sent, and it is tried again later")
 os.remove(story.CHAT_MEMORY_FILE)
 cog, guild, g, s = setup_cog(); guild.nsfw_level = discord.NSFWLevel.age_restricted
 calls.clear(); answers[:] = [chapter()]
@@ -339,13 +344,13 @@ cog, guild, g, s = setup_cog()
 def opts_out(): g["optout"].append(102); return chapter()
 calls.clear(); answers[:] = [opts_out]
 ok(run(cog.generate_chapter(guild, at(10, 3))) == "stale" and g["next_draft"] is None and s["gen_failures"] == 0 and s["status"] == "running", "an opt-out during the request: the answer is thrown away")
-ok(0 < s["retry_at"] - time.time() <= story.STALE_RETRY_SECONDS and run(cog.generate_chapter(guild, time.time())) == "skip" and len(calls) == 1, "and the next request waits a little")
+ok(0 < s["retry_at"] - NOW <= story.STALE_RETRY_SECONDS and run(cog.generate_chapter(guild, NOW)) == "skip" and len(calls) == 1, "and the next request waits a little")
 answers[:] = [chapter()]
-ok(run(cog.generate_chapter(guild, at(10, 3))) == "ok" and "102" not in s["cast"] and "Max" not in calls[-1]["content"].split("<stats>")[0].split("<bible>")[1], "the next try writes without them")
+ok(run(cog.generate_chapter(guild, at(10, 4))) == "ok" and "102" not in s["cast"] and "Max" not in calls[-1]["content"].split("<stats>")[0].split("<bible>")[1], "the next try writes without them")
 cog, guild, g, s = setup_cog()
 guild.channels[10].on_read = lambda: g["optout"].append(102)
 calls.clear(); answers[:] = [chapter()]
-ok(run(cog.generate_chapter(guild, at(10, 3))) == "stale" and not calls and s["retry_at"] > time.time(), "an opt-out while the channels are read: nothing is sent at all")
+ok(run(cog.generate_chapter(guild, at(10, 3))) == "stale" and not calls and s["retry_at"] > NOW, "an opt-out while the channels are read: nothing is sent at all")
 cog, guild, g, s = setup_cog()
 def mod_pauses(): story.pause(s, "mod"); return llm.LLMUnavailable("timeout")
 answers[:] = [mod_pauses]
@@ -358,8 +363,8 @@ ok(run(cog.generate_chapter(guild, at(10, 3))) == "stale", "a hidden member took
 # failures
 cog, guild, g, s = setup_cog()
 calls.clear(); answers[:] = [llm.LLMUnavailable("service")]
-ok(run(cog.generate_chapter(guild, at(10, 3))) == "retry" and s["gen_failures"] == 1 and s["retry_at"] > time.time() and stored()["season"]["gen_failures"] == 1, "a failed request is booked and saved")
-ok(run(cog.generate_chapter(guild, time.time())) == "skip" and len(calls) == 1, "and not tried again at once")
+ok(run(cog.generate_chapter(guild, at(10, 3))) == "retry" and s["gen_failures"] == 1 and s["retry_at"] > NOW and stored()["season"]["gen_failures"] == 1, "a failed request is booked and saved")
+ok(run(cog.generate_chapter(guild, NOW)) == "skip" and len(calls) == 1, "and not tried again at once")
 for _ in range(2): s["retry_at"] = 0; answers[:] = [llm.LLMUnavailable("service")]; run(cog.generate_chapter(guild, at(10, 3)))
 s["retry_at"] = 0; answers[:] = [llm.LLMUnavailable("service")]
 ok(run(cog.generate_chapter(guild, at(10, 3))) == "paused" and s["status"] == "paused" and s["pause_reason"] == "api" and stored()["season"]["pause_reason"] == "api", "the fourth failure pauses the season")
@@ -393,8 +398,8 @@ ok(run(cog.generate_bible(guild)) == "skip", "only a season in setup gets a bibl
 def round_open():
     cog, guild, g, s = setup_cog(); g["optout"].append(500)
     story.keep_draft(g, story.accept_chapter(chapter())[0])
-    node = story.post_draft(g, time.time())
-    node["proposal_at"] = node["closes_at"] = time.time() + 3600
+    node = story.post_draft(g, NOW)
+    node["proposal_at"] = node["closes_at"] = NOW + 3600
     return cog, guild, g, node
 cog, guild, g, node = round_open()
 calls.clear(); answers[:] = [NS(ok=True, reason="")]
@@ -412,7 +417,7 @@ answers[:] = [llm.LLMUnavailable("timeout")]
 ok(run(cog.check_proposal(guild, 10, "Nach Süden")) == ("unavailable", "") and "10" not in node["proposals"] and "10" not in stored()["season"]["nodes"]["n1"]["proposals"], "the check failed: forgotten, they may send it again")
 before = len(calls)
 ok(run(cog.check_proposal(guild, 11, "Den Gast fragen"))[0] == "names" and run(cog.check_proposal(guild, 11, "siehe https://x.example"))[0] == "link" and run(cog.check_proposal(guild, 11, "x" * 121))[0] == "long" and len(calls) == before and "11" not in node["proposals"], "the hard rules come first and cost no request")
-def window_closes(): node["proposal_at"] = time.time() - 1; return NS(ok=True, reason="")
+def window_closes(): node["proposal_at"] = NOW - 1; return NS(ok=True, reason="")
 answers[:] = [window_closes]
 ok(run(cog.check_proposal(guild, 12, "Nach Westen")) == ("late", "") and "12" not in node["proposals"], "a verdict after the window closed comes too late")
 ok(run(cog.check_proposal(guild, 13, "Nach Osten")) == ("closed", ""), "no window any more")
