@@ -117,7 +117,7 @@ Sonderfälle:
 - Stimm- und vorschlagsberechtigt ist nur, wer verifiziert ist: wer die Zielrolle der
   Verifikation hat (`target_role_id` aus `verification.json`, nur lesend über
   `load_json`, wie webapi fremde Dateien liest) — gegen Zweitaccounts. Kein Mindestlevel.
-  **Annahme:** Ist auf einem Server keine Zielrolle gesetzt, dürfen alle Mitglieder
+  Ist auf einem Server keine Zielrolle gesetzt, dürfen alle Mitglieder
   abstimmen, und `/story start` weist den Mod darauf hin.
 
 ## Vorschläge
@@ -188,7 +188,7 @@ Mitgliedern anfühlen, also bekommt die KI pro Figur:
   den letzten 7 Tagen, nur aus Kanälen, die `listen_channel_ok` erlaubt (öffentlich,
   nicht NSFW, nicht in `listen_exclude`), nur Text, gekürzt auf `CAST_MESSAGE_CHARS`.
   Dieselben Regeln wie beim Mithören — nichts, was das Mithören nicht auch lesen dürfte.
-  Abgerufen einmal pro Runde beim Erzeugen, nicht gespeichert. **Annahme:** Ist das
+  Abgerufen einmal pro Runde beim Erzeugen, nicht gespeichert. Ist das
   Mithören oder das Gedächtnis auf dem Server aus (oder chat nicht geladen), werden
   gar keine Nachrichten gelesen; die Geschichte hat dann nur Notizen und Stats.
 - **Stats** aus `stats.db` (nur lesend, eigene Verbindung wie webapi): Nachrichten der
@@ -521,13 +521,8 @@ Vom Owner entschieden; die Werte stehen auch an den jeweiligen Stellen oben.
 | Besetzung | `CAST_SIZE = 6`, Nachrücken über Abstimmen bis `CAST_MAX = 10` |
 | Material pro Figur | `CAST_MESSAGES = 15` aus 7 Tagen, Stats der letzten 30 Tage |
 | Einzelstimmen | Bis Staffelende behalten, dann nur Zählung und Teilnehmerliste |
-
-Noch offen:
-
-- Stimmrecht ohne gesetzte Zielrolle: angenommen ist „alle dürfen abstimmen, mit Hinweis
-  an den Mod“ (siehe [Abstimmen in Discord](#abstimmen-in-discord)).
-- Nachrichten der Besetzung ohne Mithören: angenommen ist „keine Nachrichten, wenn das
-  Mithören aus ist“ (siehe [Mitglieder in der Geschichte](#mitglieder-in-der-geschichte)).
+| Stimmrecht ohne Zielrolle | Alle dürfen abstimmen, mit Hinweis an den Mod (entschieden 2026-12-10) |
+| Nachrichten ohne Mithören | Keine Nachrichten der Besetzung, solange das Mithören aus ist (entschieden 2026-12-10) |
 
 ## Zu ändernde Stellen (Überblick)
 
