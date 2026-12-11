@@ -60,8 +60,8 @@ VOTE_BITS = 20
 PROPOSALS_ENABLED = True
 PROPOSAL_MAX_CHARS = 120
 
-CAST_SIZE = 6
-CAST_MAX = 10
+CAST_SIZE = 8
+CAST_MAX = 12
 
 OPTION_KEYS = ("A", "B", "C")
 PROPOSAL_KEY = "D"
@@ -930,7 +930,7 @@ GEN_RETRY_SECONDS = 15 * 60
 # failure, but the next request waits this long: each one is paid for.
 STALE_RETRY_SECONDS = 5 * 60
 
-BIBLE_ROLES = 12  # asked for; CAST_MAX are needed
+BIBLE_ROLES = 15  # asked for; CAST_MAX are needed, the rest is spare for joining after a member left
 BIBLE_BEATS_MIN = 3
 BIBLE_PREMISE_CHARS = 1500
 BIBLE_BEAT_CHARS = 300

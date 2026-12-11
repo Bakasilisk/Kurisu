@@ -28,7 +28,7 @@ def judge(node, uid, verdict, now=None): return story.judge_proposal(node, uid, 
 
 def fresh(rounds=3):
     g = story.guild_story({}, 1); s = story.new_season(g, rounds=rounds)
-    s["status"] = "running"; s["bible"] = {"roles": [f"Rolle {i}" for i in range(12)]}
+    s["status"] = "running"; s["bible"] = {"roles": [f"Rolle {i}" for i in range(story.BIBLE_ROLES)]}
     return g, s
 def draft(g, s, final=False, **kw):
     accepted, _ = story.accept_chapter(chapter(final=final, **kw), final=final)
@@ -151,10 +151,12 @@ story.close_round(node, at(10, 22))
 ok(not story.remove_proposal(node) and story.choose(node, "s") == ("D", "vote"), "option D can't be removed once the round is closed")
 
 # ---- cast, opt-out, voting rights ----
-members = [(i, False) for i in range(1, 11)] + [(50, True)]
-cast = story.pick_cast(members, active=[9, 50, 3, 4, 9], excluded={3}, size=6, seed="s1")
-ok(cast[:2] == [9, 4] and len(cast) == 6 and len(set(cast)) == 6 and 3 not in cast and 50 not in cast and cast == story.pick_cast(members, active=[9, 50, 3, 4, 9], excluded={3}, size=6, seed="s1"), "cast: active first, no bots, nobody excluded, same seed same cast: %r" % cast)
-ok(len(story.pick_cast(members, excluded=set(range(1, 9)), seed="s")) == 2, "small server: a smaller cast")
+ok(story.CAST_SIZE <= story.CAST_MAX < story.BIBLE_ROLES, "the bible has roles to spare beyond a full cast")
+members = [(i, False) for i in range(1, story.CAST_MAX + 1)] + [(50, True)]
+cast = story.pick_cast(members, active=[9, 50, 3, 4, 9], excluded={3}, size=story.CAST_SIZE, seed="s1")
+ok(cast[:2] == [9, 4] and len(cast) == story.CAST_SIZE and len(set(cast)) == story.CAST_SIZE and 3 not in cast and 50 not in cast and cast == story.pick_cast(members, active=[9, 50, 3, 4, 9], excluded={3}, size=story.CAST_SIZE, seed="s1"), "cast: active first, no bots, nobody excluded, same seed same cast: %r" % cast)
+ok(len(story.pick_cast(members, active=[9, 50, 3, 4, 9], excluded={3}, seed="s1")) == story.CAST_SIZE, "the default size is CAST_SIZE")
+ok(len(story.pick_cast(members, excluded=set(range(1, story.CAST_MAX - 1)), seed="s")) == 2, "small server: a smaller cast")
 g, s = fresh()
 story.set_optout(g, 3, True); story.set_optout(g, 3, True)
 ok(g["optout"] == [3] and story.excluded_ids(g, chat_optout=[4, 5]) == {3, 4, 5}, "story opt-out plus chat opt-out")
@@ -163,12 +165,13 @@ ok(g["optin_override"] == [4] and story.excluded_ids(g, chat_optout=[4, 5]) == {
 story.set_optout(g, 4, True, chat_out=True); story.set_optout(g, 3, False)
 ok(g["optout"] == [4] and g["optin_override"] == [] and story.excluded_ids(g, chat_optout=[4]) == {4}, "opting out again drops the override: %r" % g)
 ok(story.add_cast(s, 1, "Rin", 1) and not story.add_cast(s, 1, "Rin", 1) and s["cast"]["1"] == {"name": "Rin", "role": "Rolle 0", "since": 1, "left": None}, "cast entry with the first free role")
-for uid in range(2, 11): story.add_cast(s, uid, f"M{uid}", 2)
-ok(len(s["cast"]) == story.CAST_MAX and not story.add_cast(s, 11, "Zu viel", 2), "cast is capped")
+for uid in range(2, story.CAST_MAX + 1): story.add_cast(s, uid, f"M{uid}", 2)
+ok(len(s["cast"]) == story.CAST_MAX and not story.add_cast(s, story.CAST_MAX + 1, "Zu viel", 2), "cast is capped")
 ok(story.leave_cast(s, 1, 2) and not story.leave_cast(s, 1, 2) and not story.leave_cast(s, 77, 2) and s["cast"]["1"]["left"] == 3, "leaving takes effect in the next chapter")
 playing, leaving = story.cast_view(s, 3)
-ok(leaving == [(1, "Rin", "Rolle 0")] and len(playing) == 9 and story.cast_view(s, 4)[1] == [] and (1, "Rin", "Rolle 0") not in story.cast_view(s, 4)[0], "written out once, then gone")
-ok(story.add_cast(s, 11, "Neu", 3) and s["cast"]["11"]["role"] == "Rolle 10" and not story.add_cast(s, 1, "Rin", 3), "a free seat gets a new role; nobody returns")
+ok(leaving == [(1, "Rin", "Rolle 0")] and len(playing) == story.CAST_MAX - 1 and story.cast_view(s, 4)[1] == [] and (1, "Rin", "Rolle 0") not in story.cast_view(s, 4)[0], "written out once, then gone")
+late = story.CAST_MAX + 1
+ok(story.add_cast(s, late, "Neu", 3) and s["cast"][str(late)]["role"] == f"Rolle {story.CAST_MAX}" and not story.add_cast(s, 1, "Rin", 3), "a free seat gets a new role; nobody returns")
 ok(story.may_vote([5, 6], 6) and not story.may_vote([5], 6) and story.may_vote([], None), "voting needs the verified role, unless none is set")
 g, s = fresh(); story.add_cast(s, 1, "Rin", 1); story.add_cast(s, 2, "Mayu", 1); draft(g, s)
 ok(not story.take_out(g, 77) and g["next_draft"] is not None, "taking out someone who isn't playing changes nothing")
@@ -288,10 +291,10 @@ ok(node["result_id"] is None and node["resync"] is False, "posting keeps the new
 # ---- starting a season ----
 def setup_season(bible=True):
     g = story.guild_story({}, 1); s = story.new_season(g)
-    if bible: s["bible"] = {"roles": [f"Rolle {i}" for i in range(12)]}
+    if bible: s["bible"] = {"roles": [f"Rolle {i}" for i in range(story.BIBLE_ROLES)]}
     return g, s
-members = [(i, False) for i in range(1, 11)] + [(50, True)]
-names = {uid: f"M{uid}" for uid in range(1, 11)}; names[50] = "Bot"
+members = [(i, False) for i in range(1, story.CAST_MAX + 1)] + [(50, True)]
+names = {uid: f"M{uid}" for uid in range(1, story.CAST_MAX + 1)}; names[50] = "Bot"
 g, s = setup_season(bible=False); before = copy.deepcopy(g)
 ok(story.begin_season(g, members, names=names, seed="s") is None and g == before, "no bible: the season does not start")
 g, s = setup_season(); s["status"] = "paused"; before = copy.deepcopy(g)
@@ -314,7 +317,7 @@ added = story.join_cast(s, node, {2: "Alt", 3: "Weg", 5: "Fünf", 6: "Sechs", 7:
 ok(added == [7, 5, 6] and s["cast"]["7"] == {"name": "Sieben", "role": "Rolle 2", "since": 2, "left": None} and "99" not in s["cast"] and len(s["cast"]) == 5 and s["cast"]["3"]["left"] == 2, "voters join in the order of their first vote, only eligible ones, nobody twice: %r" % added)
 ok(story.join_cast(s, node, {5: "Fünf", 7: "Sieben"}) == [], "joining again adds nobody")
 g, s, node = open_round()
-for uid in range(1, 9): story.add_cast(s, uid, f"M{uid}", 1)
+for uid in range(1, story.CAST_MAX - 1): story.add_cast(s, uid, f"M{uid}", 1)
 for uid in (1, 20, 21, 22): story.cast_vote(node, uid, "A", at(10, 13))
 ok(story.join_cast(s, node, {uid: f"M{uid}" for uid in (1, 20, 21, 22)}) == [20, 21] and len(s["cast"]) == story.CAST_MAX and "22" not in s["cast"], "joining stops at CAST_MAX")
 node["votes"] = None

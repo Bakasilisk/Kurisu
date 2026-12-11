@@ -180,11 +180,11 @@ Die Leitplanken unten sind der Preis dafür.
 
 **Wer dabei ist (Besetzung):**
 
-- Beim Staffelstart wählt der Code eine Besetzung von `CAST_SIZE` (6) Mitgliedern:
+- Beim Staffelstart wählt der Code eine Besetzung von `CAST_SIZE` (8) Mitgliedern:
   zuerst wer in den letzten 14 Tagen aktiv war (Stats), dann zufällig, gesät mit der
   Staffel-Id. Kein Bot, kein Abgemeldeter, nur aktuelle Mitglieder.
 - Wer in einer Runde abstimmt und noch nicht in der Besetzung ist, kann nachrücken
-  (höchstens `CAST_MAX`, 10) — Mitmachen wird so sichtbar belohnt. Das Nachrücken geschieht,
+  (höchstens `CAST_MAX`, 12) — Mitmachen wird so sichtbar belohnt. Das Nachrücken geschieht,
   wenn die Runde schließt (`join_cast`): in der Reihenfolge der ersten Stimme, bis `CAST_MAX`
   erreicht ist, und nur wer noch Mitglied und nicht abgemeldet ist.
 - Jede Figur bekommt beim Start eine feste Rolle aus der Bibel (z. B. „die Archivarin“),
@@ -374,8 +374,10 @@ später eine Ergänzung statt eines Umbaus.
   der Bot hat dort keine Rechte mehr, oder `/story kanal aus` hat ihn entfernt) oder
   `chapter_<grund>` (das Kapitel fiel zweimal durch die Prüfung, z. B. `chapter_names`). `gen_failures` und `retry_at` zählen fehlgeschlagene
   Anfragen und halten fest, ab wann die nächste erlaubt ist.
-- `bible.roles` sind die Rollen für die Besetzung (mindestens `CAST_MAX`). Eine Rolle
-  wird nie weitergegeben, und wer die Besetzung verlassen hat, kehrt nicht zurück.
+- `bible.roles` sind die Rollen für die Besetzung (angefragt werden `BIBLE_ROLES`, 15;
+  mindestens `CAST_MAX`, 12, müssen brauchbar sein). Eine Rolle wird nie weitergegeben,
+  und wer die Besetzung verlassen hat, kehrt nicht zurück; die übrigen Rollen reichen
+  dafür, dass danach noch jemand nachrücken kann.
 - Die Fristen (`opens_at`, `proposal_at`, `closes_at`, Epoch) setzt der Code beim Posten.
   Aus ihnen und `phase` berechnet `due_step` den einen fälligen Schritt.
 - `proposals` hält die eingereichten Vorschläge nur während des Fensters; nach dem
@@ -654,7 +656,7 @@ Vom Owner entschieden; die Werte stehen auch an den jeweiligen Stellen oben.
 | Stimmrecht | Nur Verifizierte (Zielrolle der Verifikation), kein Mindestlevel |
 | Vorschläge | In v1 an (`PROPOSALS_ENABLED = True`) |
 | Bits | 20 Bits pro Person und Runde (`VOTE_BITS`) |
-| Besetzung | `CAST_SIZE = 6`, Nachrücken über Abstimmen bis `CAST_MAX = 10` |
+| Besetzung | `CAST_SIZE = 8`, Nachrücken über Abstimmen bis `CAST_MAX = 12`, 15 Rollen in der Bibel (`BIBLE_ROLES`) (geändert 2026-12-11, vorher 6, 10 und 12 Rollen) |
 | Material pro Figur | `CAST_MESSAGES = 15` aus 7 Tagen, Stats der letzten 30 Tage |
 | Einzelstimmen | Bis Staffelende behalten, dann nur Zählung und Teilnehmerliste |
 | Stimmrecht ohne Zielrolle | Alle dürfen abstimmen, mit Hinweis an den Mod (entschieden 2026-12-10) |

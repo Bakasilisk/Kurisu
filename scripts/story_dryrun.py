@@ -35,7 +35,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 
 # Invented names: no member of any server.
-CAST = ("Mirelle", "Tobin", "Lenz", "Aylis", "Jorun", "Kessa")
+CAST = ("Mirelle", "Tobin", "Lenz", "Aylis", "Jorun", "Kessa", "Brann", "Ysolde")
 VOTERS = 12
 
 

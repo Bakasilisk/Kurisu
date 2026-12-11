@@ -35,7 +35,7 @@ def opt(title, risk="mid", text="Was dann geschieht."): return NS(title=title, t
 def chapter(text=WORDS, options=None, final=False):
     if options is None: options = [] if final else [opt("Tür öffnen", "low"), opt("Warten"), opt("Fliehen", "high")]
     return NS(chapter=text, options=options, state_changes=NS(**{f: [] for f in story.CHANGE_FIELDS}))
-ROLES = [f"die Rolle {i}" for i in range(12)]
+ROLES = [f"die Rolle {i}" for i in range(story.BIBLE_ROLES)]
 BIBLE = story.accept_bible(NS(premise="Eine Stadt.", beats=["Der Fund.", "Der Verrat.", "Die Flucht."], ending="Sie bleibt.", tone="Trocken.", roles=list(ROLES)))[0]
 
 # The model: every request is recorded, the answers are queued. An answer may
@@ -614,7 +614,7 @@ def fresh(with_season=False):
 def snap(g): return json.dumps(g, sort_keys=True)
 def bible_answer(premise="Eine Stadt am Fluss.", beats=("Der Fund.", "Der Verrat.", "Die Flucht."), ending="Sie bleibt.", tone="Trocken.", roles=ROLES):
     return NS(premise=premise, beats=list(beats), ending=ending, tone=tone, roles=list(roles))
-WORST = bible_answer(premise="p" * 1500, beats=[f"{i} " + "b" * 297 for i in range(10)], ending="e" * 800, tone="t" * 400, roles=[f"r{i:02d}" + "x" * 37 for i in range(12)])
+WORST = bible_answer(premise="p" * 1500, beats=[f"{i} " + "b" * (story.BIBLE_BEAT_CHARS - 2) for i in range(story.ROUNDS_MAX)], ending="e" * 800, tone="t" * 400, roles=[f"r{i:02d}" + "x" * (story.ROLE_MAX_CHARS - 3) for i in range(story.BIBLE_ROLES)])
 
 # slash-only commands under the prefix: one line, nothing else
 SLASH_ONLY = [("story_vorschlag", {"text": "Den Turm besteigen"}), ("story_optout", {}), ("story_optin", {}), ("story_start", {"runden": 8, "ton": None}),
@@ -712,6 +712,12 @@ cog, guild, g, chan, log = fresh(with_season=True)
 cog.bot.cogs["Economy"] = economy.Economy(cog.bot)
 cmd(cog, "story_bibel_annehmen")
 ok(f"{story.VOTE_BITS} Bits" in chan.sent[0]["content"], "with economy the bits are announced")
+# the announcement of a full starting cast, worst case: the longest variant (with bits), names of 32 characters that all escape to 64
+cog, guild, g, chan, log = fresh(with_season=True)
+cog.bot.cogs["Economy"] = economy.Economy(cog.bot)
+for uid in range(1, story.CAST_SIZE + 1): story.add_cast(g["season"], uid, "*" * 32, 1)
+text = cog._announcement(guild, g["season"], [int(uid) for uid in g["season"]["cast"]])
+ok(len(g["season"]["cast"]) == story.CAST_SIZE and len(text) <= 2000 and text.count("\\*") == 32 * story.CAST_SIZE and f"{story.VOTE_BITS} Bits" in text, "the announcement of a full cast fits a message: %d" % len(text))
 cog, guild, g, chan, log = fresh(with_season=True)
 cog._chat_optout = lambda guild: 1 / 0
 before = snap(g)
@@ -875,6 +881,13 @@ ctx = cmd(cog, "story_besetzung_entfernen", MOD, True, Mem(102, "Max"))
 ok(g["season"]["cast"]["102"]["left"] == 2 and "nächsten Kapitel" in ctx.text() and "/story optout" not in ctx.text(), "besetzung entfernen after the first chapter: the character leaves")
 before = snap(g)
 ok("spielt gerade nicht mit" in cmd(cog, "story_besetzung_entfernen", MOD, True, Mem(104, "Ida")).text() and snap(g) == before, "besetzung entfernen: someone not playing")
+# a full cast, worst case: names of 32 characters and roles of ROLE_MAX_CHARS, nearly all of it escaped
+cog, guild, g, chan, log = fresh(with_season=True)
+g["season"]["status"] = "running"
+g["season"]["bible"] = {**g["season"]["bible"], "roles": ["*" * (story.ROLE_MAX_CHARS - 2) + f"{i:02d}" for i in range(story.BIBLE_ROLES)]}
+for uid in range(1, story.CAST_MAX + 1): story.add_cast(g["season"], uid, "*" * 32, 1)
+ctx = cmd(cog, "story_besetzung")
+ok(len(g["season"]["cast"]) == story.CAST_MAX and ctx.text().count("\n") == story.CAST_MAX and len(ctx.text()) <= 2000 and len(ctx.replies) == 1, "besetzung zeigen with a full cast fits a message: %d" % len(ctx.text()))
 
 # kanal
 cog, guild, g, s, chan, log = setup_cog(draft=True)

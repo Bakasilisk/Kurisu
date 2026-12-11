@@ -760,8 +760,8 @@ season plan privately before it starts: `story start` drafts it, `story bibel ne
 `story bibel annehmen` starts the season. Without a story channel no season can start.
 
 **Members in the story.** Members appear as side characters without opting in; whoever doesn't
-want to uses `/story optout`, at any time. The initial cast is 6 recently active members; members
-who vote can join it as the rounds close, up to 10 (only current members who haven't opted out).
+want to uses `/story optout`, at any time. The initial cast is 8 recently active members; members
+who vote can join it as the rounds close, up to 12 (only current members who haven't opted out).
 Someone who opted out of chat's memory (`/mynotes optout`) counts as opted out here too, until
 they run `/story optin`. An opted-out or removed member leaves the story with the next chapter;
 a chapter already written that still uses them is not posted but written again. An option that
