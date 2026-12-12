@@ -890,7 +890,10 @@ Small standalone commands that don't fit any other feature; toggle with `.featur
 
 `.help` / `/help` lists the cogs you have any usable command in. `.help <cog>` /
 `/help cog:<cog>` (case-insensitive) then lists that cog's commands you can use, with a one-line
-description each. `/help`'s `cog` option autocompletes to the cogs you can use.
+description each. A slash command is named as it can be typed: a group shows the subcommand that
+stands for it (`/story status`, not `/story`), and a command without a slash form shows only its
+`.` name. A cog with many commands is listed over several messages. `/help`'s `cog` option
+autocompletes to the cogs you can use.
 
 ### Management
 

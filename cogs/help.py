@@ -4,6 +4,9 @@ from discord.ext import commands
 
 from .management import reply_ephemeral_aware
 
+# A cog's command list is sent as embed descriptions (Discord allows 4096).
+PAGE_CHARS = 4000
+
 
 class Help(commands.Cog):
     def __init__(self, bot):
@@ -17,10 +20,33 @@ class Help(commands.Cog):
 
     @staticmethod
     def _line(command: commands.Command) -> str:
+        """One command as the help lists it. The slash form is named as it
+        can be typed: a group with subcommands can't be invoked by itself via
+        /, only under its fallback name, and a command without an app command
+        has no slash form. The text is the description written for the slash
+        UI where there is one, else the first line of the docstring."""
         text = f"`.{command.qualified_name}`"
-        if isinstance(command, (commands.HybridCommand, commands.HybridGroup)):
-            text += f" / `/{command.qualified_name}`"
-        return f"{text} — {command.short_doc or 'No description.'}"
+        # Falsy without a slash form: None on a command, MISSING on a group.
+        if getattr(command, "app_command", None):
+            fallback = getattr(command, "fallback", None)
+            if fallback:
+                text += f" / `/{command.qualified_name} {fallback}`"
+            elif not isinstance(command, commands.HybridGroup):
+                text += f" / `/{command.qualified_name}`"
+        return f"{text} — {command.description or command.short_doc or 'No description.'}"
+
+    @staticmethod
+    def _pages(lines: list[str], limit: int = PAGE_CHARS) -> list[str]:
+        """The lines joined into as few texts of at most `limit` characters
+        as it takes, never splitting a line (one longer than `limit` is cut)."""
+        pages, current = [], ""
+        for line in (line[:limit] for line in lines):
+            if current and len(current) + 1 + len(line) > limit:
+                pages.append(current)
+                current = line
+            else:
+                current = f"{current}\n{line}" if current else line
+        return pages + [current] if current else pages
 
     async def _accessible_by_cog(self, ctx) -> dict[str, list[commands.Command]]:
         by_cog: dict[str, list[commands.Command]] = {}
@@ -81,9 +107,10 @@ class Help(commands.Cog):
             return
 
         commands_ = sorted(by_cog[match], key=lambda c: c.qualified_name)
-        value = "\n".join(self._line(command) for command in commands_)
-        embed = discord.Embed(title=f"📖 {match} Commands", description=value, color=discord.Color.blurple())
-        await self._reply(ctx, embed=embed)
+        # A cog with many commands doesn't fit one embed description.
+        for page in self._pages([self._line(command) for command in commands_]):
+            embed = discord.Embed(title=f"📖 {match} Commands", description=page, color=discord.Color.blurple())
+            await self._reply(ctx, embed=embed)
 
 
 async def setup(bot):
